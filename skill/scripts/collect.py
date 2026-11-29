@@ -350,6 +350,15 @@ def _default_date_to(date_to_raw: str | None) -> str | None:
     return _parse_date(s)
 
 
+def _publication_datetime(iso: str | None) -> datetime | None:
+    if not iso:
+        return None
+    try:
+        return datetime.fromisoformat(iso)
+    except (ValueError, TypeError):
+        return None
+
+
 def _filter_by_date(
     posts: list[dict],
     date_from: str | None,
@@ -359,19 +368,11 @@ def _filter_by_date(
     if not date_from and not date_to:
         return posts
 
-    def parse(iso: str | None) -> datetime | None:
-        if not iso:
-            return None
-        try:
-            return datetime.fromisoformat(iso)
-        except (ValueError, TypeError):
-            return None
-
-    lo = parse(date_from)
-    hi = parse(date_to)
+    lo = _publication_datetime(date_from)
+    hi = _publication_datetime(date_to)
     out: list[dict] = []
     for p in posts:
-        pa = parse(p.get("published_at"))
+        pa = _publication_datetime(p.get("published_at"))
         if pa is None:
             continue
         if lo is not None and pa < lo:
@@ -1020,21 +1021,31 @@ def _validate_resume_identity(
             )
 
 
+def _reject_json_constant(value: str):
+    raise ValueError(f"non-standard numeric constant {value}")
+
+
+def _reject_duplicate_keys(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate JSON key")
+        value[key] = item
+    return value
+
+
+def _strict_resume_json(text: str) -> object:
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        object_pairs_hook=_reject_duplicate_keys,
+    )
+
+
 def _parse_resume_posts(
     posts_payload: bytes | None,
     csv_payload: bytes | None,
 ) -> list[dict]:
-    def reject_constant(value: str):
-        raise ValueError(f"non-standard numeric constant {value}")
-
-    def reject_duplicate_keys(pairs):
-        value = {}
-        for key, item in pairs:
-            if key in value:
-                raise ValueError("duplicate JSON key")
-            value[key] = item
-        return value
-
     if posts_payload is not None:
         try:
             text = posts_payload.decode("utf-8")
@@ -1056,11 +1067,7 @@ def _parse_resume_posts(
                     f"resume posts JSONL line {line_number} is invalid"
                 )
             try:
-                value = json.loads(
-                    line,
-                    parse_constant=reject_constant,
-                    object_pairs_hook=reject_duplicate_keys,
-                )
+                value = _strict_resume_json(line)
             except (
                 json.JSONDecodeError,
                 MemoryError,
@@ -1176,17 +1183,9 @@ def _canonical_resume_identity(url: str) -> tuple[str, str]:
 def _latest_published_at(posts: list[dict]) -> str | None:
     """返回既有帖子中最新(published_at 最大)的 ISO 字符串;无法解析则 None。"""
 
-    def parse(iso):
-        if not iso:
-            return None
-        try:
-            return datetime.fromisoformat(iso)
-        except (ValueError, TypeError):
-            return None
-
     best, best_dt = None, None
     for p in posts:
-        dt = parse(p.get("published_at"))
+        dt = _publication_datetime(p.get("published_at"))
         if dt is not None and (best_dt is None or dt > best_dt):
             best_dt, best = dt, p.get("published_at")
     return best
@@ -1499,23 +1498,8 @@ def _checkpoint_parameters(
 
 def _strict_checkpoint_object(payload: bytes) -> dict:
     """Decode checkpoint metadata without duplicate keys or non-JSON numbers."""
-    def reject_constant(value: str):
-        raise ValueError(f"non-standard numeric constant {value}")
-
-    def reject_duplicate_keys(pairs):
-        value = {}
-        for key, item in pairs:
-            if key in value:
-                raise ValueError("duplicate JSON key")
-            value[key] = item
-        return value
-
     try:
-        value = json.loads(
-            payload.decode("utf-8"),
-            parse_constant=reject_constant,
-            object_pairs_hook=reject_duplicate_keys,
-        )
+        value = _strict_resume_json(payload.decode("utf-8"))
     except (
         UnicodeDecodeError,
         json.JSONDecodeError,

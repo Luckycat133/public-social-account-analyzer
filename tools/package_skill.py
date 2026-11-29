@@ -9,15 +9,20 @@ import zipfile
 
 def package_skill(root: Path, output: Path) -> None:
     files = [root / "SKILL.md", root / "VERSION"]
-    for directory in ("agents", "assets", "references", "scripts"):
-        files.extend(
-            path for path in (root / directory).rglob("*")
-            if path.is_file() and "__pycache__" not in path.relative_to(root).parts
-            and not any(part.startswith(".") for part in path.relative_to(root).parts)
-            and path.suffix not in {".pyc", ".pyo"}
-        )
-    if any(path.is_symlink() for path in files):
+    if root.is_symlink() or any(path.is_symlink() for path in files):
         raise ValueError("skill archives do not accept symbolic links")
+    for directory in ("agents", "assets", "references", "scripts"):
+        source = root / directory
+        if source.is_symlink():
+            raise ValueError("skill archives do not accept symbolic links")
+        for path in source.rglob("*"):
+            parts = path.relative_to(root).parts
+            if "__pycache__" in parts or any(part.startswith(".") for part in parts):
+                continue
+            if path.is_symlink():
+                raise ValueError("skill archives do not accept symbolic links")
+            if path.is_file() and path.suffix not in {".pyc", ".pyo"}:
+                files.append(path)
     with TemporaryDirectory(dir=output.parent) as directory:
         candidate = Path(directory) / "package.skill"
         with zipfile.ZipFile(candidate, "x") as archive:

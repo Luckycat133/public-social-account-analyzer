@@ -361,28 +361,28 @@ def _safe_get(d, *keys, default=None):
     return cur
 
 
+def _lifecycle_value(analysis, key):
+    """Prefer an explicit top-level value (including null) to legacy meta fields."""
+    if isinstance(analysis, dict) and key in analysis:
+        return analysis[key]
+    return _safe_get(analysis, "meta", key)
+
+
 def _classification_lifecycle_rows(analysis) -> list[list[str]]:
-    meta = analysis.get("meta", {}) if isinstance(analysis, dict) else {}
-
-    def lifecycle_value(key):
-        if isinstance(analysis, dict) and key in analysis:
-            return analysis.get(key)
-        return meta.get(key) if isinstance(meta, dict) else None
-
-    status = lifecycle_value("classification_status")
+    status = _lifecycle_value(analysis, "classification_status")
     status_labels = {
         "pending-model": "pending-model（待分类）",
         "partial-model": "partial-model（部分分类）",
         "completed": "completed（已完成）",
     }
-    coverage = lifecycle_value("classification_coverage")
+    coverage = _lifecycle_value(analysis, "classification_coverage")
     if not isinstance(coverage, dict):
         coverage = {}
     rate = coverage.get("rate")
     rate_label = "—" if rate is None else fmt_float(rate, 4)
     return [
         ["分类状态 (classification_status)", status_labels.get(status, status or "—")],
-        ["分类版本 (classification_version)", lifecycle_value("classification_version") or "—"],
+        ["分类版本 (classification_version)", _lifecycle_value(analysis, "classification_version") or "—"],
         ["分类总数 (total_count)", fmt_int(coverage.get("total_count"))],
         ["已分类数 (classified_count)", fmt_int(coverage.get("classified_count"))],
         ["待分类数 (pending_count)", fmt_int(coverage.get("pending_count"))],
@@ -390,36 +390,36 @@ def _classification_lifecycle_rows(analysis) -> list[list[str]]:
     ]
 
 
-def _business_insight_lifecycle_rows(analysis) -> list[list[str]]:
-    meta = analysis.get("meta", {}) if isinstance(analysis, dict) else {}
+_INSIGHT_STATUS_LABELS = {
+    "pending-model": "pending-model（待生成）",
+    "partial-model": "partial-model（部分可核验）",
+    "completed": "completed（已完成）",
+}
 
-    def lifecycle_value(key):
-        if isinstance(analysis, dict) and key in analysis:
-            return analysis.get(key)
-        return meta.get(key) if isinstance(meta, dict) else None
+_BUSINESS_INSIGHT_STATUS_LABELS = {
+    **_INSIGHT_STATUS_LABELS,
+    "not-requested": "not-requested（未请求）",
+}
 
-    status = lifecycle_value("business_insight_status")
-    status_labels = {
-        "not-requested": "not-requested（未请求）",
-        "pending-model": "pending-model（待生成）",
-        "partial-model": "partial-model（部分可核验）",
-        "completed": "completed（已完成）",
-    }
-    required = lifecycle_value("business_insight_required")
+
+def _insight_lifecycle_rows(analysis, prefix, label, status_labels) -> list[list[str]]:
+    required = _lifecycle_value(analysis, f"{prefix}_required")
     required_label = "是" if required is True else ("否" if required is False else "—")
-    rows = [
-        ["业务洞察是否必需 (business_insight_required)", required_label],
-        [
-            "业务洞察状态 (business_insight_status)",
-            status_labels.get(status, status or "—"),
-        ],
-        [
-            "业务洞察版本 (business_insight_version)",
-            lifecycle_value("business_insight_version") or "—",
-        ],
+    status = _lifecycle_value(analysis, f"{prefix}_status")
+    version = _lifecycle_value(analysis, f"{prefix}_version")
+    return [
+        [f"{label}是否必需 ({prefix}_required)", required_label],
+        [f"{label}状态 ({prefix}_status)", status_labels.get(status, status or "—")],
+        [f"{label}版本 ({prefix}_version)", version or "—"],
     ]
-    contract = analysis.get("business_insights") if isinstance(analysis, dict) else None
-    provenance = contract.get("provenance") if isinstance(contract, dict) else None
+
+
+def _business_insight_lifecycle_rows(analysis) -> list[list[str]]:
+    rows = _insight_lifecycle_rows(
+        analysis, "business_insight", "业务洞察",
+        _BUSINESS_INSIGHT_STATUS_LABELS,
+    )
+    provenance = _safe_get(analysis, "business_insights", "provenance")
     if isinstance(provenance, dict):
         rows.extend(
             [
@@ -437,32 +437,9 @@ def _business_insight_lifecycle_rows(analysis) -> list[list[str]]:
 
 
 def _comment_insight_lifecycle_rows(analysis) -> list[list[str]]:
-    meta = analysis.get("meta", {}) if isinstance(analysis, dict) else {}
-
-    def lifecycle_value(key):
-        if isinstance(analysis, dict) and key in analysis:
-            return analysis.get(key)
-        return meta.get(key) if isinstance(meta, dict) else None
-
-    status = lifecycle_value("comment_insight_status")
-    status_labels = {
-        "pending-model": "pending-model（待生成）",
-        "partial-model": "partial-model（部分可核验）",
-        "completed": "completed（已完成）",
-    }
-    required = lifecycle_value("comment_insight_required")
-    required_label = "是" if required is True else ("否" if required is False else "—")
-    return [
-        ["评论语义是否必需 (comment_insight_required)", required_label],
-        [
-            "评论语义状态 (comment_insight_status)",
-            status_labels.get(status, status or "—"),
-        ],
-        [
-            "评论语义版本 (comment_insight_version)",
-            lifecycle_value("comment_insight_version") or "—",
-        ],
-    ]
+    return _insight_lifecycle_rows(
+        analysis, "comment_insight", "评论语义", _INSIGHT_STATUS_LABELS,
+    )
 
 
 def _status_count_rows(sample_boundary) -> list[list[str]]:
@@ -775,12 +752,7 @@ def _classification_is_completed(analysis) -> bool:
         != meta.get("classification_status")
     ):
         raise RenderError("analysis lifecycle conflict for classification_status")
-    status = (
-        analysis.get("classification_status")
-        if root_has_status
-        else (meta.get("classification_status") if meta_has_status else None)
-    )
-    return status == "completed"
+    return _lifecycle_value(analysis, "classification_status") == "completed"
 
 
 def build_publish_cadence(analysis) -> tuple[str, str]:

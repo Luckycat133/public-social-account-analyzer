@@ -184,3 +184,22 @@ def test_failed_build_preserves_destination_and_can_retry(tmp_path) -> None:
         package_skill(source, output)
     with zipfile.ZipFile(output) as archive:
         assert archive.read("skill/VERSION") == b"0.1.0"
+
+
+def test_distribution_directory_links_are_rejected(tmp_path) -> None:
+    import pytest
+    from tools.package_skill import package_skill
+
+    root = tmp_path / "source"
+    root.mkdir()
+    (root / "SKILL.md").write_text("# Fixture", encoding="utf-8")
+    (root / "VERSION").write_text("0.1.0", encoding="utf-8")
+    assets = root / "assets"
+    assets.mkdir()
+    output = tmp_path / "fixture.skill"
+    for link in (root / "scripts", assets / "alias"):
+        link.symlink_to(assets, target_is_directory=True)
+        with pytest.raises(ValueError, match="symbolic links"):
+            package_skill(root, output)
+        assert not output.exists()
+        link.unlink()
