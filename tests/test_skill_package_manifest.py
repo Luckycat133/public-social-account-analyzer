@@ -161,3 +161,26 @@ def test_packaged_archive_excludes_repo_only_paths(tmp_path) -> None:
     )
     for entry in required:
         assert entry in names, f"Archive missing required entry: {entry}"
+
+
+def test_failed_build_preserves_destination_and_can_retry(tmp_path) -> None:
+    import pytest
+    from tools.package_skill import package_skill
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "SKILL.md").write_text("# Fixture", encoding="utf-8")
+    output = tmp_path / "fixture.skill"
+    with pytest.raises(FileNotFoundError):
+        package_skill(source, output)
+    assert not output.exists()
+
+    (source / "VERSION").write_text("0.1.0", encoding="utf-8")
+    package_skill(source, output)
+    with zipfile.ZipFile(output) as archive:
+        assert archive.read("skill/VERSION") == b"0.1.0"
+    (source / "VERSION").write_text("0.1.1", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        package_skill(source, output)
+    with zipfile.ZipFile(output) as archive:
+        assert archive.read("skill/VERSION") == b"0.1.0"

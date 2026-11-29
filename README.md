@@ -88,7 +88,7 @@ python3 tools/check_markdown_links.py
 git diff --check
 ```
 
-命令清单不是执行记录；应保留实际退出码、skip 明细和版本指纹。当前归档测试依赖个人机器打包器，其他环境可能跳过，不能仅以 pytest 全绿认定归档已验收。
+命令清单不是执行记录；应保留实际退出码、skip 明细和版本指纹。归档测试直接调用仓库中的 `tools/package_skill.py`，再打开生成的安装包核对成员。
 
 `.skill` 运行时包只包含 Skill 所需文件；测试、评估夹具和人类文档属于仓库级发布物。打包和部署漂移检查见 [部署清单](docs/guides/deployment-package-checklist.md)。仓库中的 `skill/` 是源目录；发布前应按实际打包流程检查命名根目录、归档成员和解包可运行性，不能把源码目录直接当成已验收发行包。
 

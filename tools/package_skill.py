@@ -1,6 +1,9 @@
 """Build the public skill from the explicit distribution roots, offline."""
-from pathlib import Path
 import argparse
+import os
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
 import zipfile
 
 
@@ -15,11 +18,18 @@ def package_skill(root: Path, output: Path) -> None:
         )
     if any(path.is_symlink() for path in files):
         raise ValueError("skill archives do not accept symbolic links")
-    with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED) as archive:
-        for path in sorted(files):
-            member = zipfile.ZipInfo("skill/" + path.relative_to(root).as_posix())
-            member.external_attr = 0o100644 << 16
-            archive.writestr(member, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+    with TemporaryDirectory(dir=output.parent) as directory:
+        candidate = Path(directory) / "package.skill"
+        with zipfile.ZipFile(candidate, "x") as archive:
+            for path in sorted(files):
+                member = zipfile.ZipInfo("skill/" + path.relative_to(root).as_posix())
+                member.external_attr = 0o100644 << 16
+                member.compress_type = zipfile.ZIP_DEFLATED
+                member.file_size = path.stat().st_size
+                with path.open("rb") as source, archive.open(member, "w") as target:
+                    shutil.copyfileobj(source, target)
+        # Publish only the closed archive, preserving exclusive creation.
+        os.link(candidate, output)
 
 
 if __name__ == "__main__":
