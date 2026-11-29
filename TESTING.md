@@ -1,6 +1,6 @@
 # Skill 测试方法
 
-本项目生产代码只使用 Python 标准库；自动化测试需要 Python 3.9+ 与 `pytest`。以下命令均在仓库根目录执行。
+本项目生产代码只使用 Python 标准库；运行时支持 Python 3.9+；自动化测试需要 Python 3.10+ 与 `dev` group 中的 pytest 9（最低修复版本 9.0.3）。以下命令均在仓库根目录执行。
 
 ## 目录
 
@@ -19,9 +19,8 @@
 
 ```bash
 export PSAA_ACCEPTANCE_ROOT="$(mktemp -d)"
-python3 -m venv "$PSAA_ACCEPTANCE_ROOT/venv"
+UV_PROJECT_ENVIRONMENT="$PSAA_ACCEPTANCE_ROOT/venv" uv sync --locked --python 3.10
 source "$PSAA_ACCEPTANCE_ROOT/venv/bin/activate"
-python3 -m pip install -e ".[dev]"
 ```
 
 ## 2. 最快回归测试

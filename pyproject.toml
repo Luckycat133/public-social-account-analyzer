@@ -1,6 +1,6 @@
 [project]
 name = "public-social-account-analyzer"
-version = "0.9.9"
+version = "0.9.10"
 description = "采集公开社交媒体账号主页并输出带来源证据的账号内容分析报告（Agent Skills 规范）"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -18,11 +18,17 @@ keywords = [
   "crawler"
 ]
 
-[project.optional-dependencies]
-dev = ["pytest"]
+[dependency-groups]
+dev = ["pytest>=9.0.3,<10"]
+
+[tool.uv.dependency-groups]
+dev = {requires-python = ">=3.10"}
 
 [tool.setuptools.packages.find]
-include = ["skill*"]
+include = ["skill", "skill.scripts*"]
+
+[tool.setuptools.package-data]
+skill = ["VERSION", "SKILL.md", "assets/report-template.html"]
 
 [tool.pytest.ini_options]
 pythonpath = ["skill/scripts", "skill/scripts/collectors"]

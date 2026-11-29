@@ -13,13 +13,61 @@ jobs:
   pytest:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      matrix:
+        python: ['3.10', '3.12']
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.12'
-      - run: python -m pip install pytest==9.2.0
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install uv==0.13.1
+      - run: uv sync --locked --python "${{ matrix.python }}"
       # Tests use local fixtures and mocked transports, not live collection.
-      - run: python -m pytest tests/ -q -rs
+      - run: uv run --locked python -m pytest tests/ -q -rs
+
+  runtime-python39:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.9'
+      - name: Verify stdlib-only Skill distribution
+        run: |
+          python -m compileall -q skill/scripts
+          package_tmp=$(mktemp -d)
+          python tools/package_skill.py "$package_tmp/analyzer.skill"
+          python -m zipfile -e "$package_tmp/analyzer.skill" "$package_tmp/extracted"
+          cmp skill/VERSION "$package_tmp/extracted/skill/VERSION"
+          python -S "$package_tmp/extracted/skill/scripts/collect.py" --help
+          python -S "$package_tmp/extracted/skill/scripts/run_pipeline.py" --help
+      - name: Verify installed wheel outside the checkout
+        run: |
+          package_tmp=$(mktemp -d)
+          package_tmp=$(cd "$package_tmp" && pwd -P)
+          repo_root=$(pwd -P)
+          python -m pip wheel --no-deps --wheel-dir "$package_tmp/wheel" .
+          python -m venv "$package_tmp/runtime"
+          "$package_tmp/runtime/bin/python" -m pip install --no-deps --no-index --find-links "$package_tmp/wheel" public-social-account-analyzer
+          installed=$("$package_tmp/runtime/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib") + "/skill")')
+          cmp skill/VERSION "$installed/VERSION"
+          cmp skill/SKILL.md "$installed/SKILL.md"
+          cmp skill/assets/report-template.html "$installed/assets/report-template.html"
+          test ! -e "$installed/evals"
+          test ! -e "$installed/claude-code-skills"
+          cd "$package_tmp"
+          python -S "$installed/scripts/collect.py" --help
+          python -S "$installed/scripts/run_pipeline.py" --help
+          python -S -c 'import sys; sys.path.insert(0, sys.argv[1]); from skill_metadata import skill_release, skill_contract_sha256; print(skill_release(), skill_contract_sha256())' "$installed/scripts"
+          python -S "$installed/scripts/run_pipeline.py" \
+            --input "$repo_root/skill/evals/fixtures/bilibili-pinned-collection" \
+            --output "$package_tmp/analysis" --with-llm-tax
+          test -f "$package_tmp/analysis/dashboard.html"
+          test -f "$package_tmp/analysis/taxonomy-input.jsonl"
+          test -f "$package_tmp/analysis/delivery-summary.json"

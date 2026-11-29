@@ -17,9 +17,13 @@
 
 ## 发布前检查
 
+运行时与 `.skill` 打包/解包使用 Python 3.9+ 标准库。完整 pytest 验收使用 Python 3.10+ 开发环境；开发依赖不随运行时包分发。
+
 从仓库根目录运行：
 
 ```bash
+uv sync --locked --python 3.10
+source .venv/bin/activate
 python3 tools/check_markdown_links.py
 python3 tools/skill_eval/split_dataset.py --verify
 python3 -m pytest tests/ -q
@@ -45,6 +49,12 @@ python3 "$package_tmp/public-social-account-analyzer/scripts/run_pipeline.py" --
 ```
 
 归档根为 `skill/`。对于按目录名发现 Skill 的客户端，使用与 frontmatter `name` 一致的解包目录 `public-social-account-analyzer/`。`pyproject.toml`、`uv.lock` 的本项目版本与包内 `VERSION` 应一致。仓库级 ZIP 另以 `public-social-account-analyzer-v<version>.zip` 命名。
+
+## Python 打包边界
+
+`pyproject.toml` 供 Python 开发工具使用；生成的 wheel 只收录 `skill/scripts/` 及其实际读取的 `VERSION`、`SKILL.md`、`assets/report-template.html`，排除评测夹具和开发 Skill。它没有新增 console-script，也不替代包含 agents 与 references 的正式 `.skill` 安装包。不要用伪造版本或空合同绕过安装缺文件错误。
+
+CI 的 Python 3.9 作业实际构建并安装 wheel，在仓库之外核验版本与合同摘要，运行两个 CLI 的帮助入口以及已封存的 B 站离线夹具管线。该检查不用模型或真实平台，也不把开发依赖带入运行环境。
 
 ## 部署同步
 

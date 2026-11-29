@@ -150,7 +150,11 @@ macOS 的这两个目录是符号链接。请使用 `/private/tmp` 或 `/private
 
 ## 验证
 
+运行时为 Python 3.9+ 标准库；以下测试使用 Python 3.10+ 开发环境（uv `dev` group）。
+
 ```bash
+uv sync --locked --python 3.10
+source .venv/bin/activate
 python3 -m pytest tests/ -q
 python3 tools/skill_eval/split_dataset.py --verify
 git diff --check

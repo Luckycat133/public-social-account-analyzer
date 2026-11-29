@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+from fnmatch import fnmatchcase
 import re
 import subprocess
 import sys
@@ -34,7 +36,13 @@ def test_package_discovery_excludes_generated_workspace_namespace():
     )
 
     assert section is not None
-    assert re.search(r'^include\s*=\s*\[\s*"skill\*"\s*\]\s*$', section.group(1), re.MULTILINE)
+    include = re.search(r"^include\s*=\s*(\[[^\n]*\])", section.group(1), re.MULTILINE)
+    assert include is not None
+    patterns = ast.literal_eval(include.group(1))
+    for package in ("skill", "skill.scripts", "skill.scripts.analysis", "skill.scripts.collectors"):
+        assert any(fnmatchcase(package, pattern) for pattern in patterns), package
+    for package in ("workspace", "tests", "skill.evals", "skill.evals.datasets.fixtures", "skill.claude-code-skills"):
+        assert not any(fnmatchcase(package, pattern) for pattern in patterns), package
 
 
 def test_documented_classification_commands_enable_taxonomy_contract():

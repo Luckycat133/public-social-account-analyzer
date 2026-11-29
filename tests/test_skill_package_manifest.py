@@ -203,3 +203,21 @@ def test_distribution_directory_links_are_rejected(tmp_path) -> None:
             package_skill(root, output)
         assert not output.exists()
         link.unlink()
+
+
+def test_incomplete_installation_rejects_missing_metadata(tmp_path, monkeypatch) -> None:
+    """An installation must carry its own metadata, never invent a fallback."""
+    import pytest
+    import skill_metadata
+
+    monkeypatch.setattr(skill_metadata, "_SKILL_ROOT", tmp_path)
+    for reader, filename in (
+        (skill_metadata.skill_release, "VERSION"),
+        (skill_metadata.skill_contract_sha256, "SKILL.md"),
+    ):
+        reader.cache_clear()
+        try:
+            with pytest.raises(FileNotFoundError, match=filename):
+                reader()
+        finally:
+            reader.cache_clear()

@@ -1,6 +1,6 @@
 # 公开社交媒体账号内容分析器
 
-[![Version](https://img.shields.io/badge/version-0.9.2-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.9.10-blue.svg)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.9-blue.svg)](pyproject.toml)
 
 面向具体公开账号、创作者和品牌号的 Agent Skill。它把公开资料和内容采集为可审计的不可变产物，再生成指标、分类输入与报告；未知字段保持 `null`，受限任务保留已有证据并明确范围。
@@ -39,10 +39,7 @@ npx skills add Luckycat133/public-social-account-analyzer
 ## 快速开始
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python3 -m pip install -e ".[dev]"
-
+# Python 3.9+ 标准库运行时，无需安装开发依赖
 python3 skill/scripts/collect_bilibili_complete.py \
   "https://space.bilibili.com/<uid>" \
   --out-prefix workspace/bilibili-collection
@@ -79,12 +76,15 @@ Agent 查看已生成结果时，先读 `delivery-summary.json` 与 `final-respo
 
 ## 开发与验证
 
+运行时保持 Python 3.9+、零第三方依赖；开发测试要求 Python 3.10+ 和 uv（CI 固定 0.13.1）。开发依赖使用本地 `dev` group，不再提供 `.[dev]` extra；锁文件仅保留已修复的 pytest 9 分支。Python 3.9 运行时使用脚本入口，或 `uv sync --locked --no-dev --python 3.9`，不要在该环境启用测试组。
+
 ```bash
+uv sync --locked --python 3.10
+source .venv/bin/activate
 python3 -m pytest tests/ -q
 python3 tools/check_markdown_links.py
 python3 tools/skill_eval/split_dataset.py --verify
 python3 -m compileall -q skill/scripts
-python3 tools/check_markdown_links.py
 git diff --check
 ```
 
