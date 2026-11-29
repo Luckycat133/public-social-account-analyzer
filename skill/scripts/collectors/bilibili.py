@@ -38,6 +38,7 @@ from ._constants import (
     validate_public_all_max_items,
     validate_public_limit,
 )
+from ._utils import extract_hashtags as _extract_hashtags
 from ._utils import now_iso as _now_iso
 from ._utils import parse_int as _int
 from ._utils import ts_to_iso as _to_iso
@@ -908,18 +909,6 @@ def _date_matches(
     if date_to and published_at > date_to:
         return False
     return True
-
-
-def _extract_hashtags(*texts: Any) -> list[str]:
-    """从文本中按 #标签# 形式提取话题标签。"""
-    tags: list[str] = []
-    for t in texts:
-        if not t or not isinstance(t, str):
-            continue
-        for m in re.findall(r"#([^#\s]+)#?", t):
-            if m and m not in tags:
-                tags.append(m)
-    return tags
 
 
 def _parse_duration(v: Any) -> int | None:

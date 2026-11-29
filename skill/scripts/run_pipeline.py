@@ -249,6 +249,16 @@ def _evidence_only_response(summary: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _collection_artifact_paths(reader: VerifiedWorkspaceReader) -> set[str]:
+    manifested = {item["path"] for item in reader.manifest.get("artifacts", [])}
+    missing = COLLECTION_REQUIRED_ARTIFACTS - manifested
+    if missing:
+        raise PipelineError(
+            "collection is missing required input: " + ", ".join(sorted(missing))
+        )
+    return manifested
+
+
 def run_evidence_delivery(collection_dir: str, output_dir: str) -> PipelineResult:
     """Commit a fixed evidence-only delivery, including zero-post outcomes."""
     output = preflight_workspace_target(output_dir)
@@ -261,12 +271,7 @@ def run_evidence_delivery(collection_dir: str, output_dir: str) -> PipelineResul
         raise PipelineError(f"collection verification failed: {exc}") from exc
 
     with reader_context as reader:
-        manifested = {item["path"] for item in reader.manifest.get("artifacts", [])}
-        missing = COLLECTION_REQUIRED_ARTIFACTS - manifested
-        if missing:
-            raise PipelineError(
-                "collection is missing required input: " + ", ".join(sorted(missing))
-            )
+        _collection_artifact_paths(reader)
         profile_artifact = reader.read("source/profile.json")
         posts_artifact = reader.read("source/posts.jsonl")
         task_artifact = reader.read("task.json")
@@ -842,14 +847,7 @@ def validate_pipeline_inputs(
         raise PipelineError(f"collection verification failed: {exc}") from exc
 
     with reader_context as reader:
-        manifested = {
-            item["path"] for item in reader.manifest.get("artifacts", [])
-        }
-        missing = COLLECTION_REQUIRED_ARTIFACTS - manifested
-        if missing:
-            raise PipelineError(
-                "collection is missing required input: " + ", ".join(sorted(missing))
-            )
+        manifested = _collection_artifact_paths(reader)
         profile_artifact = reader.read("source/profile.json")
         posts_artifact = reader.read("source/posts.jsonl")
         task_artifact = reader.read("task.json")
@@ -964,14 +962,7 @@ def run_pipeline(
             ) from exc
 
     with reader_context as reader:
-        manifested = {
-            item["path"] for item in reader.manifest.get("artifacts", [])
-        }
-        missing = COLLECTION_REQUIRED_ARTIFACTS - manifested
-        if missing:
-            raise PipelineError(
-                "collection is missing required input: " + ", ".join(sorted(missing))
-            )
+        manifested = _collection_artifact_paths(reader)
 
         reads = {
             relative: reader.read(relative)
