@@ -54,16 +54,22 @@ public-social-account-analyzer/
     ├── VERSION                            # Skill 语义版本
     ├── agents/openai.yaml                 # Codex UI 元数据与默认调用提示
     ├── scripts/                           # Python 执行脚本
-    │   ├── README.md                       # 脚本入口、模块边界与依赖说明
     │   ├── collect.py                     # 通用采集入口；平台级范围默认值
     │   ├── bounded_attempt_runner.py      # 完整模式的有界重试与最佳证据选择
     │   ├── collect_bilibili_complete.py  # B站完整采集与有界重试编排
     │   ├── collect_douyin_complete.py    # 抖音完整采集与有界重试编排
     │   ├── collect_douyin_authorized.py   # 抖音账号本人 OpenAPI 入口
     │   ├── import_index_snapshot.py       # 抖音公开索引证据导入
-    │   ├── normalize.py                   # 归一化（FR-008）
-    │   ├── analyze.py                      # 确定性指标 + 两阶段模型输入校验
-    │   ├── render_report.py               # Markdown + HTML 报告渲染
+    │   ├── analysis/                      # 离线归一化、分析与报告
+    │   │   ├── normalize.py               # 归一化（FR-008）
+    │   │   ├── analyze.py                 # 指标/模型合同编排与兼容导出
+    │   │   ├── comments.py                # 评论证据、采样和外部语义结果校验
+    │   │   ├── evidence.py                # 作品证据 URL、来源与完整性
+    │   │   ├── numeric.py                 # 分位数与有限数值舍入
+    │   │   ├── compare.py                 # 多份冻结分析比较
+    │   │   ├── pattern_library.py         # 跨分析内容模式汇总
+    │   │   ├── render_report.py           # Markdown + HTML 报告渲染
+    │   │   └── report_charts.py           # 报告图表与仪表盘
     │   ├── run_pipeline.py                # 推荐的不可变分析编排入口
     │   ├── immutable_workspace.py         # create-only 提交与核验协议
     │   ├── execution_timing.py            # 结构化总耗时与阶段耗时
@@ -170,11 +176,21 @@ public-social-account-analyzer/
 | `collect_douyin_authorized.py` | 账号本人授权入口：同次 OAuth 的 token + open_id 身份回证与官方公开视频分页 | `run()` · `main()` |
 | `import_index_snapshot.py` | 将 Agent 已核验的公开索引证据导入为非穷尽、可审计采集提交 | `run()` · `main()` |
 | `run_pipeline.py` | 推荐分析入口：只读核验采集提交，在新目录完成归一化、分析、渲染、验证与提交 | `run_pipeline()` · `main()` |
-| `normalize.py` | 各平台原始字段 → 统一数据模型；内存 API 由流水线使用，legacy CLI 不修改已密封工作区 | `normalize_in_memory()` · `normalize_post()` · `dedup_posts()` |
-| `analyze.py` | 确定性指标，以及 taxonomy、business-insight 与 comment-insight prompt/result 严格合同；无 LLM、无网络 | `analyze_in_memory()` · `build_taxonomy_prompt()` · `validate_business_insight_results()` · `validate_comment_insight_results()` |
-| `render_report.py` | 从已校验对象生成同合同的 Markdown 与 HTML 报告 | `render_in_memory()` · `build_metrics_dashboard()` · `build_strategy()` |
+| `analysis/normalize.py` | 各平台原始字段 → 统一数据模型；内存 API 由流水线使用，legacy CLI 不修改已密封工作区 | `normalize_in_memory()` · `normalize_post()` · `dedup_posts()` |
+| `analysis/analyze.py` | 确定性指标，以及 taxonomy、business-insight 与 comment-insight prompt/result 严格合同；无 LLM、无网络 | `analyze_in_memory()` · `build_taxonomy_prompt()` · `validate_business_insight_results()` · `validate_comment_insight_results()` |
+| `analysis/render_report.py` | 从已校验对象生成同合同的 Markdown 与 HTML 报告 | `render_in_memory()` · `build_metrics_dashboard()` · `build_strategy()` |
 | `immutable_workspace.py` | create-only 工作区、manifest SHA-256、`.complete` 提交与 identity-bound 读取 | `ImmutableWorkspace` · `VerifiedWorkspaceReader` |
 | `execution_timing.py` | 带时区起止时间、monotonic 总耗时和固定阶段累计 | `ExecutionTimer` |
+
+### 分析域（skill/scripts/analysis/）
+
+`analyze.py` 保留原函数、常量导入接口并编排分析；纯领域模块不反向导入它。依赖为 `analyze → comments → evidence → numeric`，`analyze` 也直接调用证据与数值函数。`evidence` 仅复用 `collectors.url_policy` 的纯 URL 校验，不启动采集或网络请求。
+
+| 模块 | 职责 | 关键符号 |
+|:---|:---|:---|
+| `comments.py` | 严格 JSONL、父作品绑定、采样账本、代表评论与外部语义结果合同；每个父作品单遍保留一个最优代表，排序及同分首次优先规则不变 | `analyze_comments_in_memory()` · `validate_comment_insight_results()` · `build_comment_insights_prompt()` |
+| `evidence.py` | 统一作品与搜索索引证据解析，以及采集时间、链接和指标完整性判定 | `_resolve_post_evidence()` · `_evidence_coverage()` |
+| `numeric.py` | 无状态数值原语，统一分位数插值与 NaN/Infinity 舍入规则 | `percentile()` · `rnd()` |
 
 ### 适配器层（skill/scripts/collectors/）
 
