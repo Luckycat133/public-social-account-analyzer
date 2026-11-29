@@ -117,16 +117,7 @@ python3 "${SKILL_CREATOR_DIR:?}/eval-viewer/generate_review.py" \
 
 ## 7. 发布门禁
 
-```bash
-validation_root=$(mktemp -d)
-cp -R skill "$validation_root/public-social-account-analyzer"
-python3 "${SKILL_CREATOR_DIR:?}/scripts/quick_validate.py" \
-  "$validation_root/public-social-account-analyzer"
-python3 tools/skill_eval/split_dataset.py --verify
-python3 tools/skill_eval/split_dataset.py --dry-run --strict
-python3 -m pytest tests/ -q
-git diff --check
-```
+先执行[部署与打包清单](deployment-package-checklist.md)中的仓库检查和解包验收。修改评测数据时，另跑 `python3 tools/skill_eval/split_dataset.py --dry-run --strict`。
 
 发布前还要确认：
 
@@ -135,5 +126,3 @@ git diff --check
 3. 候选在有/无 Skill 对照中有可解释的收益，且不存在高风险回归。
 4. README、USAGE、references、CHANGELOG 与脚本行为一致。
 5. 包中不含凭据、真实私有数据、评测 workspace 或生成的任务目录。
-
-仓库源目录名固定为 `skill/`，因此不得直接拿它做安装根目录或严格目录名校验；验证和打包都先复制为 `public-social-account-analyzer/`。

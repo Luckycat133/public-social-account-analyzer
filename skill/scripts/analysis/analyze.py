@@ -21,6 +21,10 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from immutable_workspace import WorkspaceError, reject_sealed_workspace
+from analysis.normalize import (
+    COLLECTION_STATUS_CANON as COLLECTION_STATUS_CANON,
+    normalize_collection_status_with_source,
+)
 from csv_contract import parse_hashtag_cell, parse_structured_object_cell
 from field_coverage import METRIC_FIELDS as PUBLIC_METRIC_FIELDS, compute_field_coverage
 from task_contract import TAX_FORMAT as _TAX_FORMAT
@@ -61,15 +65,6 @@ COLLECTION_STATUS_ORDER = (
     "DELETED",
     "RESTRICTED",
 )
-COLLECTION_STATUS_CANON = {
-    "success": "SUCCESS",
-    "ok": "SUCCESS",
-    "partial": "PARTIAL",
-    "failed": "FAILED",
-    "fail": "FAILED",
-    "deleted": "DELETED",
-    "restricted": "RESTRICTED",
-}
 # 默认排除的标记(§1)
 FLAG_FIELDS = ["is_pinned", "is_repost", "is_promoted"]
 
@@ -271,12 +266,7 @@ def parse_json_object(v: Any) -> Dict[str, Any]:
 
 def parse_collection_status(v: Any) -> Tuple[str, str]:
     """Return a trusted collection status and its provenance."""
-    if v is None or (isinstance(v, str) and not v.strip()):
-        return "PARTIAL", "inferred_missing"
-    status = COLLECTION_STATUS_CANON.get(str(v).strip().lower())
-    if status is None:
-        return "PARTIAL", "inferred_invalid"
-    return status, "declared"
+    return normalize_collection_status_with_source(v)
 
 
 def parse_dt(v: Any) -> Optional[datetime]:
@@ -367,24 +357,9 @@ def build_posts(raw_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """将 CSV 行映射为统一 Post 结构（见 collection-schema.md §5 / §6）。"""
     posts: List[Dict[str, Any]] = []
     for row in raw_rows:
-        collection_status, derived_status_source = parse_collection_status(
-            row.get("collection_status")
+        collection_status, collection_status_source = normalize_collection_status_with_source(
+            row.get("collection_status"), row.get("collection_status_source")
         )
-        supplied_status_source = row.get("collection_status_source")
-        if (
-            derived_status_source == "declared"
-            and (
-                supplied_status_source == "declared"
-                or (
-                    collection_status == "PARTIAL"
-                    and supplied_status_source
-                    in {"inferred_missing", "inferred_invalid"}
-                )
-            )
-        ):
-            collection_status_source = supplied_status_source
-        else:
-            collection_status_source = derived_status_source
         post: Dict[str, Any] = {
             "platform": row.get("platform"),
             "post_id": row.get("post_id"),

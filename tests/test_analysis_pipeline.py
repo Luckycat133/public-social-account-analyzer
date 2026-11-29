@@ -1180,6 +1180,14 @@ def test_taxonomy_topic_requires_at_least_one_han_character():
         )
 
 
+def test_jsonl_count_preserves_unicode_line_separators_inside_strings():
+    post = dict(_sample_post(), title="first\u2028second")
+    payload = (json.dumps(post, ensure_ascii=False) + "\n").encode("utf-8")
+    assert _pipeline_module()._jsonl_record_count(payload, "posts") == 1
+    result = normalize.normalize_in_memory(None, payload)
+    assert len(result.rows) == result.coverage["input_line_count"] == 1
+
+
 def test_classification_json_rejects_duplicate_object_keys():
     pipeline = _pipeline_module()
     payload = b'[{"post_id":"1","topic":"one","topic":"two"}]'

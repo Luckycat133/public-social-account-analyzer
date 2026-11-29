@@ -26,21 +26,14 @@ from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
 
 from immutable_workspace import WorkspaceError, reject_sealed_workspace
+from field_coverage import METRIC_FIELDS as PUBLIC_METRIC_FIELDS
 from csv_contract import canonical_json, normalize_hashtags, serialize_csv_row
 
 # 中国平台默认时区（无 tz 时区信息时标注 +08:00）。
 CST = timezone(timedelta(hours=8))
 
 # 统一指标字段（collection-schema.md §6），顺序即 CSV 顺序。
-METRIC_FIELDS = [
-    "views",
-    "likes",
-    "comments",
-    "favorites",
-    "shares",
-    "coins",
-    "danmaku",
-]
+METRIC_FIELDS = list(PUBLIC_METRIC_FIELDS)
 
 # Post 顶层字段（collection-schema.md §5），顺序即 CSV 顺序。
 POST_FIELDS = [
@@ -296,14 +289,15 @@ def normalize_collection_status(raw: Any) -> str:
     return normalize_collection_status_with_source(raw)[0]
 
 
-def normalize_collection_status_with_source(raw: Any) -> tuple[str, str]:
+def normalize_collection_status_with_source(raw: Any, supplied_source: Any = None) -> tuple[str, str]:
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return "PARTIAL", "inferred_missing"
-    value = str(raw).strip().lower()
-    status = COLLECTION_STATUS_CANON.get(value)
-    if status in COLLECTION_STATUSES:
-        return status, "declared"
-    return "PARTIAL", "inferred_invalid"
+    status = COLLECTION_STATUS_CANON.get(str(raw).strip().lower())
+    if status not in COLLECTION_STATUSES:
+        return "PARTIAL", "inferred_invalid"
+    if status == "PARTIAL" and supplied_source in {"inferred_missing", "inferred_invalid"}:
+        return status, supplied_source
+    return status, "declared"
 
 
 def get_metric_value(raw: dict, field: str) -> Any:
@@ -423,24 +417,9 @@ def _normalize_post_record(
     if isinstance(source_rank, bool) or not isinstance(source_rank, int) or source_rank < 1:
         source_rank = None
 
-    collection_status, derived_status_source = (
-        normalize_collection_status_with_source(raw.get("collection_status"))
+    collection_status, collection_status_source = normalize_collection_status_with_source(
+        raw.get("collection_status"), raw.get("collection_status_source")
     )
-    supplied_status_source = raw.get("collection_status_source")
-    if (
-        derived_status_source == "declared"
-        and (
-            supplied_status_source == "declared"
-            or (
-                collection_status == "PARTIAL"
-                and supplied_status_source
-                in {"inferred_missing", "inferred_invalid"}
-            )
-        )
-    ):
-        collection_status_source = supplied_status_source
-    else:
-        collection_status_source = derived_status_source
     if collection_status_source != "declared":
         log_warning(
             "COLLECTION_STATUS_INFERRED",
@@ -609,45 +588,16 @@ def write_csv(rows: list[dict], path: str) -> None:
         _write_csv_rows(rows, fh)
 
 
-def normalize_in_memory(
-    profile: dict | None, posts_jsonl: bytes | str
-) -> NormalizationResult:
-    """Normalize verified JSONL bytes without reading from or writing to disk."""
-    if profile is not None and not isinstance(profile, dict):
-        raise ValueError("profile must be an object")
-    if isinstance(posts_jsonl, bytes):
-        try:
-            text = posts_jsonl.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ValueError("posts JSONL is not UTF-8") from exc
-    elif isinstance(posts_jsonl, str):
-        text = posts_jsonl
-    else:
-        raise TypeError("posts_jsonl must be bytes or text")
-
-    raw_posts: list[dict] = []
-    parse_errors: list[str] = []
-    input_line_count = 0
-    for lineno, line in enumerate(text.splitlines(), start=1):
-        if not line.strip():
-            continue
-        input_line_count += 1
-        try:
-            value = json.loads(line)
-        except json.JSONDecodeError as exc:
-            parse_errors.append(f"line {lineno}: {exc}")
-            continue
-        if not isinstance(value, dict):
-            parse_errors.append(f"line {lineno}: post must be an object")
-            continue
-        raw_posts.append(value)
-
+def _normalize_rows(
+    profile: dict | None, raw_posts: list[dict], parse_error_count: int
+) -> tuple[list[dict], dict]:
     kept_raw, duplicate_count = dedup_posts(raw_posts)
     published_reference_year = _latest_explicit_published_year(kept_raw)
     normalized: list[dict] = []
     per_post_visibility: dict[str, dict] = {}
     errors: list[dict] = []
     warnings: list[dict] = []
+    platforms: dict[str, int] = {}
     for raw in kept_raw:
         row, post_errors, post_warnings = _normalize_post_record(
             raw, published_reference_year=published_reference_year
@@ -658,15 +608,12 @@ def normalize_in_memory(
         key = f"{row.get('platform')}:{row.get('post_id')}"
         per_post_visibility[key] = row["_visibility"]
 
-    platforms: dict[str, int] = {}
-    for row in normalized:
         platform = row.get("platform") or "unknown"
         platforms[platform] = platforms.get(platform, 0) + 1
 
     coverage = {
-        "input_line_count": input_line_count,
         "raw_count": len(raw_posts),
-        "parse_errors": len(parse_errors),
+        "parse_errors": parse_error_count,
         "duplicate_count": duplicate_count,
         "post_count": len(normalized),
         "valid_count": sum(1 for row in normalized if post_is_valid(row)),
@@ -690,6 +637,44 @@ def normalize_in_memory(
             else None
         ),
     }
+    return normalized, coverage
+
+
+def normalize_in_memory(
+    profile: dict | None, posts_jsonl: bytes | str
+) -> NormalizationResult:
+    """Normalize verified JSONL bytes without reading from or writing to disk."""
+    if profile is not None and not isinstance(profile, dict):
+        raise ValueError("profile must be an object")
+    if isinstance(posts_jsonl, bytes):
+        try:
+            text = posts_jsonl.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("posts JSONL is not UTF-8") from exc
+    elif isinstance(posts_jsonl, str):
+        text = posts_jsonl
+    else:
+        raise TypeError("posts_jsonl must be bytes or text")
+
+    raw_posts: list[dict] = []
+    parse_errors: list[str] = []
+    input_line_count = 0
+    for lineno, line in enumerate(io.StringIO(text, newline=None), start=1):
+        if not line.strip():
+            continue
+        input_line_count += 1
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError as exc:
+            parse_errors.append(f"line {lineno}: {exc}")
+            continue
+        if not isinstance(value, dict):
+            parse_errors.append(f"line {lineno}: post must be an object")
+            continue
+        raw_posts.append(value)
+
+    normalized, shared_coverage = _normalize_rows(profile, raw_posts, len(parse_errors))
+    coverage = {"input_line_count": input_line_count, **shared_coverage}
     output = io.StringIO(newline="")
     _write_csv_rows(normalized, output)
     return NormalizationResult(normalized, output.getvalue(), coverage)
@@ -715,32 +700,8 @@ def run(input_dir: str, output_dir: str) -> dict:
         sys.stderr.write(f"[warn] 未找到 profile.json: {profile_path}\n")
 
     raw_posts, parse_errors = read_posts_jsonl(posts_path)
-    kept_raw, duplicate_count = dedup_posts(raw_posts)
-    published_reference_year = _latest_explicit_published_year(kept_raw)
-
-    # 归一化每条；附加 _visibility（仅供统计，不写入 CSV）；收集字段级解析错误。
-    normalized: list[dict] = []
-    per_post_visibility: dict[str, dict] = {}
-    errors: list[dict] = []
-    warnings: list[dict] = []
-    for raw in kept_raw:
-        row, post_errors, post_warnings = _normalize_post_record(
-            raw, published_reference_year=published_reference_year
-        )
-        errors.extend(post_errors)
-        warnings.extend(post_warnings)
-        normalized.append(row)
-        key = f"{row.get('platform')}:{row.get('post_id')}"
-        per_post_visibility[key] = row["_visibility"]
-
-    valid_count = sum(1 for row in normalized if post_is_valid(row))
-    metric_coverage = compute_metric_coverage(normalized)
-
-    # 平台分布。
-    platforms: dict[str, int] = {}
-    for row in normalized:
-        p = row.get("platform") or "unknown"
-        platforms[p] = platforms.get(p, 0) + 1
+    normalized, shared_coverage = _normalize_rows(profile, raw_posts, len(parse_errors))
+    coverage = {"input_dir": os.path.abspath(input_dir), **shared_coverage}
 
     os.makedirs(output_dir, exist_ok=True)
     csv_path = os.path.join(output_dir, "normalized-posts.csv")
@@ -748,33 +709,6 @@ def run(input_dir: str, output_dir: str) -> dict:
 
     write_csv(normalized, csv_path)
 
-    coverage = {
-        "input_dir": os.path.abspath(input_dir),
-        "raw_count": len(raw_posts),
-        "parse_errors": len(parse_errors),
-        "duplicate_count": duplicate_count,
-        "post_count": len(normalized),
-        "valid_count": valid_count,
-        "platforms": platforms,
-        "metric_coverage": metric_coverage,
-        "per_post_field_visibility": per_post_visibility,
-        "errors": errors,
-        "warnings": warnings,
-        "warning_count": len(warnings),
-        "profile_field_visibility": (
-            profile.get("field_visibility") if isinstance(profile, dict) else None
-        ),
-        "profile": (
-            {
-                "platform": profile.get("platform"),
-                "account_name": profile.get("account_name"),
-                "account_id": profile.get("account_id"),
-                "collected_at": profile.get("collected_at"),
-            }
-            if isinstance(profile, dict)
-            else None
-        ),
-    }
     with open(coverage_path, "w", encoding="utf-8") as fh:
         json.dump(coverage, fh, ensure_ascii=False, indent=2)
 

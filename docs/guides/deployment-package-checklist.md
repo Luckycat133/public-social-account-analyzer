@@ -11,145 +11,38 @@
 
 标准 `.skill` 打包器会排除根级 `evals/`；因此不能把它当作"包含完整测试环境"的发布物。`scripts/analysis/{analyze,normalize,render_report}.py` 是 `run_pipeline.py` 与 `collect.py` 在运行时实际 `from analysis.X import ...` 进来的分析引擎子包；0.9.2 由旧的 `scripts/legacy/` 改名而来，目录名现在反映真实职责。`scripts/README.md` 在 0.9.2 起已删除（与 SKILL.md 重复）。
 
-## 目录结构参考（v0.9.2+）
-
-```
-skill/
-├── SKILL.md
-├── VERSION
-├── agents/
-├── assets/
-├── evals/                 ← 不进 .skill
-├── references/
-│   ├── data-schema.md          (路由)
-│   ├── analysis-rules.md       (路由)
-│   ├── exceptions.md
-│   ├── cookie-guide.md
-│   ├── workflow.md
-│   ├── douyin-index-evidence.md
-│   ├── PLATFORM_COMPARISON.md
-│   ├── metrics-and-sampling.md
-│   ├── model-insights.md
-│   ├── comment-insights.md
-│   ├── collection-schema.md
-│   ├── analysis-schema.md
-│   ├── artifact-contract.md
-│   └── platforms/
-│       ├── bilibili.md
-│       ├── douyin.md
-│       ├── weibo.md
-│       └── xiaohongshu.md
-└── scripts/
-    ├── collect.py
-    ├── collect_bilibili_complete.py
-    ├── collect_douyin_complete.py
-    ├── collect_douyin_authorized.py
-    ├── run_pipeline.py
-    ├── import_index_snapshot.py
-    ├── resolve_profile_url.py
-    ├── sign_server.py
-    ├── bounded_attempt_runner.py
-    ├── csv_contract.py
-    ├── execution_timing.py
-    ├── field_coverage.py
-    ├── immutable_workspace.py
-    ├── task_contract.py
-    ├── validate_model_results.py
-    ├── skill_metadata.py
-    ├── analysis/                ← 运行时分析引擎子包
-    │   ├── __init__.py
-    │   ├── analyze.py           ← 确定性分析、分类矩阵、高低表现
-    │   ├── normalize.py         ← 字段归一化
-    │   └── render_report.py     ← Markdown/HTML 报告渲染
-    └── collectors/
-        ├── __init__.py
-        ├── base.py
-        ├── bilibili.py
-        ├── douyin.py
-        ├── douyin_openapi.py
-        ├── douyin_cookies.py
-        ├── weibo.py
-        ├── xiaohongshu.py
-        ├── cookie_loader.py
-        ├── platform_cookies.py
-        ├── adapter_registry.py
-        ├── browser_backend.py
-        ├── url_policy.py
-        ├── _constants.py
-        ├── _utils.py
-        ├── _cookie_storage.py
-        ├── _douyin_browser_transport.py
-        └── _douyin_detail_contract.py
-```
-
-包前门禁: `python3 tools/check_markdown_links.py` + `python3 -m pytest tests/test_skill_package_manifest.py -q` + `python3 -m pytest tests/ -q` + `python3 tools/skill_eval/split_dataset.py --verify` + `git diff --check`。任何一项失败即停止发布。
-
-```
-docs/
-├── architecture/
-│   └── STRUCTURE.md
-├── guides/
-│   ├── deployment-package-checklist.md
-│   ├── operations-trial-template.md
-│   ├── prd-v1.0-acceptance-test-plan.md
-│   └── skill-development-workflow.md
-├── prd/
-├── acceptance/
-├── plans/
-└── research/
-    └── platform-methods/
-        ├── bilibili.md
-        ├── douyin.md
-        ├── weibo.md
-        └── xiaohongshu.md
-```
+项目维护 Skill、评测数据和仓库测试保留在检出目录中。具体模块见[架构清单](../architecture/STRUCTURE.md)。运行时归档成员由 [tools/package_skill.py](../../tools/package_skill.py) 的允许目录决定。
 
 ## 发布前检查
 
-从仓库根目录执行：
+从仓库根目录运行：
 
 ```bash
-python3 -m pytest tests/ -q
+python3 tools/check_markdown_links.py
 python3 tools/skill_eval/split_dataset.py --verify
+python3 -m pytest tests/ -q
 git diff --check
-
-skill_creator_dir="${SKILL_CREATOR_DIR:?set SKILL_CREATOR_DIR to the skill-creator root}"
-validation_root=$(mktemp -d)
-cp -R skill "$validation_root/public-social-account-analyzer"
-python3 "$skill_creator_dir/scripts/quick_validate.py" \
-  "$validation_root/public-social-account-analyzer"
 ```
 
-再确认版本一致：
+完整 pytest 包含实际归档检查。线上平台可访问性、字段人工准确率、真实 OAuth 和运营试用需要各自的验收证据。
 
-```bash
-rg -n 'version =|^0\.' pyproject.toml skill/VERSION
-```
+## 打包与解包验收
 
-四项检查任一失败即停止发布。线上平台可访问性、字段人工准确率、真实 OAuth 与运营试用是独立外部验收，不能由这些命令替代。
-
-## 打包
-
-`package_skill.py` 需要作为模块运行。先复制 `skill/` 到名称与 frontmatter `name` 相同的临时目录，再打包：
+以下命令使用 Python 标准库打包，并在临时目录核对归档、版本和两个离线 CLI 入口。打包器要求新的输出路径。
 
 ```bash
 package_tmp=$(mktemp -d)
-cp -R skill "$package_tmp/public-social-account-analyzer"
-skill_creator_dir="${SKILL_CREATOR_DIR:?set SKILL_CREATOR_DIR to the skill-creator root}"
-cd "$skill_creator_dir"
-python3 -m scripts.package_skill \
-  "$package_tmp/public-social-account-analyzer" \
-  /absolute/path/to/repository/dist
+package="$package_tmp/public-social-account-analyzer.skill"
+python3 tools/package_skill.py "$package"
+unzip -t "$package"
+unzip -q "$package" -d "$package_tmp"
+cmp skill/VERSION "$package_tmp/skill/VERSION"
+mv "$package_tmp/skill" "$package_tmp/public-social-account-analyzer"
+python3 "$package_tmp/public-social-account-analyzer/scripts/collect.py" --help
+python3 "$package_tmp/public-social-account-analyzer/scripts/run_pipeline.py" --help
 ```
 
-验证产物：
-
-```bash
-unzip -t dist/public-social-account-analyzer.skill
-unzip -p dist/public-social-account-analyzer.skill public-social-account-analyzer/VERSION
-```
-
-包内 `VERSION` 必须与 `pyproject.toml` 一致。仓库级 ZIP 另以 `public-social-account-analyzer-v<version>.zip` 命名。
+归档根为 `skill/`。对于按目录名发现 Skill 的客户端，使用与 frontmatter `name` 一致的解包目录 `public-social-account-analyzer/`。`pyproject.toml`、`uv.lock` 的本项目版本与包内 `VERSION` 应一致。仓库级 ZIP 另以 `public-social-account-analyzer-v<version>.zip` 命名。
 
 ## 部署同步
 

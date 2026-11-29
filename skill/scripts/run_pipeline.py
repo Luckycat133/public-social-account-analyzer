@@ -114,129 +114,74 @@ def _jsonl_bytes(records: list[dict[str, Any]]) -> bytes:
     ).encode("utf-8")
 
 
-def _classification_json(payload: bytes) -> list[dict[str, Any]]:
+def _strict_results_json(payload: bytes, label: str) -> Any:
     def reject_constant(value: str):
-        raise ValueError(f"非标准数值常量 {value}")
+        raise ValueError(f"non-standard numeric constant {value}")
 
     def reject_duplicate_pairs(pairs):
         result = {}
         for key, value in pairs:
             if key in result:
-                raise ValueError(f"重复的键名 {key}")
+                raise ValueError(f"duplicate key {key}")
             result[key] = value
         return result
 
     try:
-        value = json.loads(
+        return json.loads(
             payload.decode("utf-8"),
             parse_constant=reject_constant,
             object_pairs_hook=reject_duplicate_pairs,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        raise PipelineError(
-            "classification results are not strict UTF-8 JSON"
-        ) from exc
+    except ValueError as exc:
+        raise PipelineError(f"{label} results are not strict UTF-8 JSON") from exc
+
+
+def _classification_json(payload: bytes) -> list[dict[str, Any]]:
+    value = _strict_results_json(payload, "classification")
     if not isinstance(value, list):
         raise PipelineError("classification results must be a JSON array")
     return value
 
 
-def _read_classification_results(path: str) -> tuple[bytes, list[dict[str, Any]]]:
-    try:
-        with open(path, "rb") as handle:
-            payload = handle.read(DEFAULT_MAX_ARTIFACT_BYTES + 1)
-    except (OSError, TypeError, ValueError) as exc:
-        raise PipelineError("classification results cannot be read") from exc
-    if len(payload) > DEFAULT_MAX_ARTIFACT_BYTES:
-        raise PipelineError("classification results are too large")
-    return payload, _classification_json(payload)
+def _insight_json(payload: bytes, label: str) -> dict[str, Any]:
+    value = _strict_results_json(payload, label)
+    if not isinstance(value, dict):
+        raise PipelineError(f"{label} results must be a JSON object")
+    return value
 
 
 def _business_insight_json(payload: bytes) -> dict[str, Any]:
-    def reject_constant(value: str):
-        raise ValueError(f"non-standard numeric constant {value}")
-
-    def reject_duplicate_pairs(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError(f"duplicate key {key}")
-            result[key] = value
-        return result
-
-    try:
-        value = json.loads(
-            payload.decode("utf-8"),
-            parse_constant=reject_constant,
-            object_pairs_hook=reject_duplicate_pairs,
-        )
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        raise PipelineError(
-            "business insight results are not strict UTF-8 JSON"
-        ) from exc
-    if not isinstance(value, dict):
-        raise PipelineError("business insight results must be a JSON object")
-    return value
+    return _insight_json(payload, "business insight")
 
 
-def _read_business_insight_results(path: str) -> tuple[bytes, dict[str, Any]]:
+def _read_results_bytes(path: str, label: str) -> bytes:
     try:
         with open(path, "rb") as handle:
             payload = handle.read(DEFAULT_MAX_ARTIFACT_BYTES + 1)
     except (OSError, TypeError, ValueError) as exc:
-        raise PipelineError("business insight results cannot be read") from exc
+        raise PipelineError(f"{label} results cannot be read") from exc
     if len(payload) > DEFAULT_MAX_ARTIFACT_BYTES:
-        raise PipelineError("business insight results are too large")
-    return payload, _business_insight_json(payload)
+        raise PipelineError(f"{label} results are too large")
+    return payload
 
 
-def _comment_insight_json(payload: bytes) -> dict[str, Any]:
-    def reject_constant(value: str):
-        raise ValueError(f"non-standard numeric constant {value}")
-
-    def reject_duplicate_pairs(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError(f"duplicate key {key}")
-            result[key] = value
-        return result
-
-    try:
-        value = json.loads(
-            payload.decode("utf-8"),
-            parse_constant=reject_constant,
-            object_pairs_hook=reject_duplicate_pairs,
-        )
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        raise PipelineError(
-            "comment insight results are not strict UTF-8 JSON"
-        ) from exc
-    if not isinstance(value, dict):
-        raise PipelineError("comment insight results must be a JSON object")
-    return value
+def _read_classification_results(path: str) -> tuple[bytes, list[dict[str, Any]]]:
+    payload = _read_results_bytes(path, "classification")
+    return payload, _classification_json(payload)
 
 
-def _read_comment_insight_results(path: str) -> tuple[bytes, dict[str, Any]]:
-    try:
-        with open(path, "rb") as handle:
-            payload = handle.read(DEFAULT_MAX_ARTIFACT_BYTES + 1)
-    except (OSError, TypeError, ValueError) as exc:
-        raise PipelineError("comment insight results cannot be read") from exc
-    if len(payload) > DEFAULT_MAX_ARTIFACT_BYTES:
-        raise PipelineError("comment insight results are too large")
-    return payload, _comment_insight_json(payload)
+def _read_insight_results(path: str, label: str) -> tuple[bytes, dict[str, Any]]:
+    payload = _read_results_bytes(path, label)
+    return payload, _insight_json(payload, label)
 
 
-def _validate_jsonl(payload: bytes, label: str) -> None:
+def _jsonl_record_count(payload: bytes, label: str) -> int:
     try:
         text = payload.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise PipelineError(f"{label} is not UTF-8") from exc
-    lines = [] if text == "" else text.split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()
-    for lineno, line in enumerate(lines, start=1):
+    count = 0
+    for lineno, line in enumerate(text.split("\n"), start=1):
         if not line.strip():
             continue
         try:
@@ -245,6 +190,8 @@ def _validate_jsonl(payload: bytes, label: str) -> None:
             raise PipelineError(f"{label} line {lineno} is invalid JSON") from exc
         if not isinstance(value, dict):
             raise PipelineError(f"{label} line {lineno} must be an object")
+        count += 1
+    return count
 
 
 def _json_bytes(value: Any) -> bytes:
@@ -261,15 +208,6 @@ def _json_bytes(value: Any) -> bytes:
         ).encode("utf-8")
     except (TypeError, ValueError) as exc:
         raise PipelineError("pipeline JSON output is invalid") from exc
-
-
-def _jsonl_record_count(payload: bytes, label: str) -> int:
-    """Validate a JSONL artifact and return its non-blank record count."""
-    _validate_jsonl(payload, label)
-    try:
-        return sum(1 for line in payload.decode("utf-8").splitlines() if line.strip())
-    except UnicodeDecodeError as exc:
-        raise PipelineError(f"{label} is not UTF-8") from exc
 
 
 def _profile_visible_count(profile: dict[str, Any]) -> int:
@@ -588,9 +526,9 @@ def _validate_output_payloads(
         "delivery-summary.json",
     ):
         _json_object(artifacts[relative], relative)
-    _validate_jsonl(artifacts["source/posts.jsonl"], "source/posts.jsonl")
+    _jsonl_record_count(artifacts["source/posts.jsonl"], "source/posts.jsonl")
     if "source/comments.jsonl" in artifacts:
-        _validate_jsonl(
+        _jsonl_record_count(
             artifacts["source/comments.jsonl"], "source/comments.jsonl"
         )
     if "source/index-evidence.json" in artifacts:
@@ -603,7 +541,7 @@ def _validate_output_payloads(
     if "source/business-insight-results.json" in artifacts:
         _business_insight_json(artifacts["source/business-insight-results.json"])
     if "source/comment-insight-results.json" in artifacts:
-        _comment_insight_json(artifacts["source/comment-insight-results.json"])
+        _insight_json(artifacts["source/comment-insight-results.json"], "comment insight")
 
     try:
         csv_rows = list(
@@ -881,15 +819,15 @@ def validate_pipeline_inputs(
         else None
     )
     business_results = (
-        _read_business_insight_results(business_insight_results_path)[1]
+        _read_insight_results(business_insight_results_path, "business insight")[1]
         if business_insight_results_path is not None
         else None
     )
     comment_payload: bytes | None = None
     comment_results: dict[str, Any] | None = None
     if comment_insight_results_path is not None:
-        comment_payload, comment_results = _read_comment_insight_results(
-            comment_insight_results_path
+        comment_payload, comment_results = _read_insight_results(
+            comment_insight_results_path, "comment insight"
         )
     comment_digest = (
         hashlib.sha256(comment_payload).hexdigest()
@@ -1002,13 +940,13 @@ def run_pipeline(
         business_insight_results: dict[str, Any] | None = None
         if business_insight_results_path is not None:
             business_insight_payload, business_insight_results = (
-                _read_business_insight_results(business_insight_results_path)
+                _read_insight_results(business_insight_results_path, "business insight")
             )
         comment_insight_payload: bytes | None = None
         comment_insight_results: dict[str, Any] | None = None
         if comment_insight_results_path is not None:
             comment_insight_payload, comment_insight_results = (
-                _read_comment_insight_results(comment_insight_results_path)
+                _read_insight_results(comment_insight_results_path, "comment insight")
             )
         comment_insight_results_sha256 = (
             hashlib.sha256(comment_insight_payload).hexdigest()
@@ -1086,7 +1024,7 @@ def run_pipeline(
             if artifact is None or artifact.payload is None:
                 continue
             if relative.endswith(".jsonl"):
-                _validate_jsonl(artifact.payload, relative)
+                _jsonl_record_count(artifact.payload, relative)
             else:
                 _json_object(artifact.payload, relative)
 

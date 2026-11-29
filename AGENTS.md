@@ -28,10 +28,11 @@ python3 skill/scripts/collect.py "https://space.bilibili.com/123456" --limit 5 -
 
 - **Dependency direction**: `entry scripts → collectors/* → shared helpers (base.py, _constants.py, _utils.py)`; 4-space indent, type hints on public interfaces, Conventional Commits (`feat(scope): ...`).
 - **PRD AC-01…AC-10 evidence**: AC-01/AC-02 require real sealed `workspace/<platform>-<id>-<date>/` (`.complete` + `manifest.json`); AC-03/AC-06 require `tests/manual_accuracy_check.py prepare|verify` bound to two immutable commits (source↔CSV self-consistency is NOT human truth); AC-10 uses `docs/guides/operations-trial-template.md`. Never mark AC PASS with placeholders.
-- **Pre-release drift check**: Run [docs/guides/deployment-package-checklist.md](docs/guides/deployment-package-checklist.md) verifying symlink/snapshot surfaces (`~/.agents/skills/`, `~/.claude/skills/`, `~/.workbuddy/skills/`), CLI flag parity, and full `pytest`.
+- **Pre-release drift check**: Run [docs/guides/deployment-package-checklist.md](docs/guides/deployment-package-checklist.md) to verify the archive from a fresh checkout, its extracted CLI and the full `pytest` suite.
 
 ## 1-Hop Pointers
 
+- [Project development Skills](.agents/SKILLS.md)
 - Architecture & full module map: [docs/architecture/STRUCTURE.md](docs/architecture/STRUCTURE.md)
 - Agent Skill contract & per-platform rules: [skill/SKILL.md](skill/SKILL.md), `skill/references/` (`data-schema.md`, `analysis-rules.md`, `exceptions.md`, `platforms/`, `douyin-index-evidence.md`)
 - Operations & acceptance plans: [USAGE.md](USAGE.md), [docs/prd/需求实现状态与抖音能力边界.md](docs/prd/需求实现状态与抖音能力边界.md), [docs/guides/prd-v1.0-acceptance-test-plan.md](docs/guides/prd-v1.0-acceptance-test-plan.md)
