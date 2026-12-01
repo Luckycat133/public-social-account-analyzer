@@ -17,6 +17,7 @@ from typing import Any
 
 from ._constants import BEIJING_TZ, PUBLIC_LIMIT_DEFAULT, validate_public_limit
 from ._utils import extract_hashtags, now_iso, parse_int, ts_to_iso
+from ._cookie_http import open_platform_request
 from .base import BaseCollector
 from .platform_cookies import cookie_header as _cookie_header
 from .url_policy import canonical_item_url, canonical_profile_url
@@ -71,7 +72,7 @@ def _http_get_text(
         headers["Cookie"] = cookie_header
     request = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with open_platform_request(request, platform=PLATFORM, timeout=15) as response:
             requested_profile = canonical_profile_url(PLATFORM, url)
             final_url = getattr(response, "geturl", lambda: url)()
             if (

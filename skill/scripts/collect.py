@@ -2182,38 +2182,23 @@ def run(
             file=sys.stderr,
         )
         return 2
-    douyin_enabled = browser_fallback if browser_fallback is not None else env_value != "0"
-    # Keep the default zero-argument loader call compatible with integrations
-    # that replace it, while passing the policy only when it disables Douyin.
-    if (
-        bilibili_cookie_records
-        or douyin_cookie_records
-        or weibo_cookie_records
-        or xiaohongshu_cookie_records
-    ):
-        adapters = _load_adapters(
-            douyin_browser_fallback=True,
-            bilibili_browser_fallback=browser_fallback,
-            bilibili_cookie_records=bilibili_cookie_records,
-            douyin_cookie_records=douyin_cookie_records,
-            weibo_cookie_records=weibo_cookie_records,
-            xiaohongshu_cookie_records=xiaohongshu_cookie_records,
-            xiaohongshu_browser_fallback=(
-                browser_fallback if browser_fallback is not None else env_value != "0"
-            ),
+    # Credentials provide session data, never permission to launch a browser.
+    # Preserve collector defaults (and the zero-argument loader contract) when
+    # neither CLI nor global environment supplies an explicit policy.
+    adapter_options: dict[str, Any] = {}
+    if any(loaded_cookie_records.values()):
+        adapter_options.update({
+            f"{platform}_cookie_records": records
+            for platform, records in loaded_cookie_records.items()
+        })
+    if browser_fallback is not None or env_value is not None:
+        enabled = browser_fallback if browser_fallback is not None else env_value == "1"
+        adapter_options.update(
+            douyin_browser_fallback=enabled,
+            bilibili_browser_fallback=enabled,
+            xiaohongshu_browser_fallback=enabled,
         )
-    elif browser_fallback is not None:
-        # Preserve the legacy Bilibili configuration value for API compatibility.
-        # Bilibili never uses it after a platform-protection response; the CLI's
-        # observable browser-fallback behavior is Douyin-only.
-        adapters = _load_adapters(
-            douyin_browser_fallback=browser_fallback,
-            bilibili_browser_fallback=browser_fallback,
-        )
-    elif douyin_enabled:
-        adapters = _load_adapters()
-    else:
-        adapters = _load_adapters(douyin_browser_fallback=False)
+    adapters = _load_adapters(**adapter_options)
     if not adapters:
         print("[FAILED] 没有可用适配器(采集器均未实现)", file=sys.stderr)
         return 2

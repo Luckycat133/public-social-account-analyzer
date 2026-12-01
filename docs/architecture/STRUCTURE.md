@@ -63,6 +63,7 @@ public-social-account-analyzer/
     │   ├── analysis/                      # 离线归一化、分析与报告
     │   │   ├── normalize.py               # 归一化（FR-008）
     │   │   ├── analyze.py                 # 指标/模型合同编排与兼容导出
+    │   │   ├── business.py                # 业务洞察证据、模板与外部结果合同
     │   │   ├── comments.py                # 评论证据、采样和外部语义结果校验
     │   │   ├── evidence.py                # 作品证据 URL、来源与完整性
     │   │   ├── numeric.py                 # 分位数与有限数值舍入
@@ -81,6 +82,7 @@ public-social-account-analyzer/
     │       ├── base.py                    # BaseCollector 抽象基类
     │       ├── _constants.py              # 共享常量（时区 + stop_reason 枚举）
     │       ├── _utils.py                  # 共享纯函数
+    │       ├── _cookie_http.py            # 微博/小红书 Cookie HTTPS 首跳与拒绝重定向
     │       ├── _cookie_storage.py         # Cookie 缓存的原子私有写入
     │       ├── adapter_registry.py        # 可选平台适配器注册
     │       ├── cookie_loader.py           # 平台 Cookie 路由
@@ -93,7 +95,7 @@ public-social-account-analyzer/
     │       ├── url_policy.py              # 跨平台 URL 安全策略
     │       ├── weibo.py                   # 微博公开 AJAX 适配器（默认启用）
     │       ├── xiaohongshu.py             # 小红书新旧主页状态与批量卡片适配器
-    │       ├── platform_cookies.py         # 微博/小红书 Cookie 文件有界解析
+    │       ├── platform_cookies.py         # 微博/小红书 Cookie 有界解析与请求头组装
     │       └── browser_backend.py         # 标准库 CDP 临时浏览器后端
     ├── references/                        # 领域数据模型与分析规则规范
     │   ├── workflow.md                    # 真实采集、模型分工与 final 交付工作流
@@ -184,10 +186,11 @@ public-social-account-analyzer/
 
 ### 分析域（skill/scripts/analysis/）
 
-`analyze.py` 保留原函数、常量导入接口并编排分析；纯领域模块不反向导入它。依赖为 `analyze → comments → evidence → numeric`，`analyze` 也直接调用证据与数值函数。`evidence` 仅复用 `collectors.url_policy` 的纯 URL 校验，不启动采集或网络请求。
+`analyze.py` 保留原函数、常量导入接口并编排分析；纯领域模块不反向导入它。依赖为 `analyze → comments/business → evidence → numeric`，`analyze` 也直接调用证据与数值函数。`evidence` 仅复用 `collectors.url_policy` 的纯 URL 校验，不启动采集或网络请求。
 
 | 模块 | 职责 | 关键符号 |
 |:---|:---|:---|
+| `business.py` | 业务证据目录、严格 JSON 合同、模板与 prompt；依赖共享字段/证据合同，无 I/O | `validate_business_insight_results()` · `build_business_context()` · `build_business_insights_prompt()` |
 | `comments.py` | 严格 JSONL、父作品绑定、采样账本、代表评论与外部语义结果合同；每个父作品单遍保留一个最优代表，排序及同分首次优先规则不变 | `analyze_comments_in_memory()` · `validate_comment_insight_results()` · `build_comment_insights_prompt()` |
 | `evidence.py` | 统一作品与搜索索引证据解析，以及采集时间、链接和指标完整性判定 | `_resolve_post_evidence()` · `_evidence_coverage()` |
 | `numeric.py` | 无状态数值原语，统一分位数插值与 NaN/Infinity 舍入规则 | `percentile()` · `rnd()` |

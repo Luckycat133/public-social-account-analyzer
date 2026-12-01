@@ -83,7 +83,9 @@ def test_load_douyin_cookie_file_rejects_foreign_domain_without_leaking_secret(
     assert COOKIE_SECRET not in str(exc_info.value)
 
 
-def test_browser_session_injects_cookie_records_through_cdp(monkeypatch):
+@pytest.mark.parametrize("domain", [".douyin.com", ".xiaohongshu.com"])
+@pytest.mark.parametrize("exported_secure", [False, True])
+def test_browser_session_injects_https_only_cookie_records_through_cdp(monkeypatch, domain, exported_secure):
     from collectors.browser_backend import BrowserSession
 
     calls = []
@@ -94,18 +96,17 @@ def test_browser_session_injects_cookie_records_through_cdp(monkeypatch):
         lambda method, params: calls.append((method, params)) or {"success": True},
     )
 
-    session.set_cookie_records(
-        (
-            {
-                "name": "sessionid",
-                "value": COOKIE_SECRET,
-                "domain": ".douyin.com",
-                "path": "/",
-                "secure": True,
-                "httpOnly": True,
-            },
-        )
-    )
+    record = {
+        "name": "sessionid",
+        "value": COOKIE_SECRET,
+        "domain": domain,
+        "path": "/",
+        "secure": exported_secure,
+        "httpOnly": True,
+    }
+    original = dict(record)
+    session.set_cookie_records((record,))
+    assert record == original  # Strengthen this browser session, not the exported record.
 
     assert calls == [
         (
@@ -113,7 +114,7 @@ def test_browser_session_injects_cookie_records_through_cdp(monkeypatch):
             {
                 "name": "sessionid",
                 "value": COOKIE_SECRET,
-                "domain": ".douyin.com",
+                "domain": domain,
                 "path": "/",
                 "secure": True,
                 "httpOnly": True,

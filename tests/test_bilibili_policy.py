@@ -443,10 +443,12 @@ def test_transport_failure_retries_once_with_same_identity(monkeypatch):
     session = Session(browser_fallback=True)
     session.cookies = {"buvid3": "stable-public-id"}
     attempts: list[list[str]] = []
+    inputs = []
     rotations: list[bool] = []
 
     def run_curl(cmd, **kwargs):
         attempts.append(list(cmd))
+        inputs.append(kwargs.get("input"))
         if len(attempts) == 1:
             raise subprocess.TimeoutExpired(cmd, 10)
         return subprocess.CompletedProcess(
@@ -469,6 +471,7 @@ def test_transport_failure_retries_once_with_same_identity(monkeypatch):
 
     assert result["data"]["ok"] is True
     assert len(attempts) == 2
+    assert inputs == ['cookie = "buvid3=stable-public-id"\n'] * 2
     assert rotations == []
     assert session.cookies == {"buvid3": "stable-public-id"}
 
@@ -1667,3 +1670,101 @@ def test_authoritative_docs_keep_bilibili_protection_and_comment_contracts_exact
     assert "VERIFICATION_REQUIRED" in exceptions
     assert "ACCESS_RESTRICTED" in exceptions
     assert "优先于此前的非平台保护原因" in exceptions
+
+
+def test_cookie_curl_request_ignores_implicit_config(monkeypatch):
+    """The actual Session request must opt out of user curlrc before any flag."""
+    session = Session(cookie_records=({"name": "SESSDATA", "value": "offline-sentinel"},))
+    commands = []
+    inputs = []
+
+    def run_curl(command, **kwargs):
+        commands.append(command)
+        inputs.append(kwargs.get("input"))
+        assert kwargs.get("shell", False) is False
+        return subprocess.CompletedProcess(command, 0, stdout='{"code":0,"data":{}}', stderr="")
+
+    monkeypatch.setattr("collectors.bilibili.subprocess.run", run_curl)
+    monkeypatch.setattr(session, "_throttle", lambda: None)
+    assert session.get_json("/x/web-interface/card", params={"mid": "123"})["code"] == 0
+    assert len(commands) == 1
+    command = commands[0]
+    assert command[:2] == ["curl", "-q"]
+    assert "--compressed" in command and "--max-time" in command
+    assert "-L" not in command and "--location" not in command
+    assert "offline-sentinel" not in repr(command)
+    assert "-b" not in command
+    assert command[command.index("--config") + 1] == "-"
+    assert inputs == ['cookie = "SESSDATA=offline-sentinel"\n']
+    assert command[-1] == "https://api.bilibili.com/x/web-interface/card?mid=123"
+
+
+@pytest.mark.parametrize("cookie_value", ['offline-"quoted"', r"offline-back\slash", r'offline-\"mixed', "offline spaces=+/%"])
+def test_cookie_config_escapes_values_without_putting_them_in_argv(monkeypatch, cookie_value):
+    session = Session(cookie_records=({"name": "SESSDATA", "value": cookie_value},))
+    captured = []
+
+    def run_curl(command, **kwargs):
+        captured.append((command, kwargs))
+        return subprocess.CompletedProcess(command, 0, stdout="response", stderr="")
+
+    monkeypatch.setattr("collectors.bilibili.subprocess.run", run_curl)
+    monkeypatch.setattr(session, "_throttle", lambda: None)
+    assert session._curl("https://api.bilibili.com/x", "https://space.bilibili.com") == "response"
+    command, kwargs = captured[0]
+    assert cookie_value not in repr(command)
+    # JSON shares the backslash/double-quote escaping for these ASCII fixtures.
+    assert kwargs["input"] == "cookie = " + json.dumps("SESSDATA=" + cookie_value) + "\n"
+    assert kwargs["text"] is True
+
+
+@pytest.mark.parametrize("failure", ["timeout", "nonzero"])
+def test_cookie_transport_errors_do_not_expose_cookie(monkeypatch, failure):
+    import traceback
+
+    sentinel = "offline-error-cookie-sentinel"
+    session = Session(cookie_records=({"name": "SESSDATA", "value": sentinel},))
+    commands = []
+
+    def run_curl(command, **kwargs):
+        commands.append(command)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(command, 10, output=sentinel, stderr=sentinel)
+        return subprocess.CompletedProcess(command, 2, stdout=sentinel, stderr=sentinel)
+
+    monkeypatch.setattr("collectors.bilibili.subprocess.run", run_curl)
+    monkeypatch.setattr(session, "_throttle", lambda: None)
+    with pytest.raises(BilibiliError) as raised:
+        session._curl("https://api.bilibili.com/x", "https://space.bilibili.com")
+    assert sentinel not in repr(commands)
+    assert sentinel not in str(raised.value)
+    assert sentinel not in "".join(traceback.format_exception(type(raised.value), raised.value, raised.value.__traceback__))
+
+
+def test_anonymous_curl_request_does_not_add_stdin_config(monkeypatch):
+    session = Session()
+    captured = []
+
+    def run_curl(command, **kwargs):
+        captured.append((command, kwargs))
+        return subprocess.CompletedProcess(command, 0, stdout="response", stderr="")
+
+    monkeypatch.setattr("collectors.bilibili.subprocess.run", run_curl)
+    monkeypatch.setattr(session, "_throttle", lambda: None)
+    assert session._curl("https://api.bilibili.com/x", "https://space.bilibili.com") == "response"
+    command, kwargs = captured[0]
+    assert command[:2] == ["curl", "-q"]
+    assert "--config" not in command and "-b" not in command
+    assert "input" not in kwargs
+
+
+@pytest.mark.parametrize("control", ["\n", "\r", "\t", "\x00", "\x7f"])
+def test_cookie_control_characters_fail_without_starting_curl(monkeypatch, control):
+    sentinel = "offline-invalid-cookie"
+    session = Session(cookie_records=({"name": "SESSDATA", "value": sentinel + control + "payload"},))
+    monkeypatch.setattr(session, "_throttle", lambda: None)
+    monkeypatch.setattr("collectors.bilibili.subprocess.run", lambda *args, **kwargs: pytest.fail("invalid config must not reach curl"))
+    with pytest.raises(BilibiliError) as raised:
+        session._curl("https://api.bilibili.com/x", "https://space.bilibili.com")
+    assert str(raised.value).endswith("B站请求传输失败")
+    assert sentinel not in str(raised.value)

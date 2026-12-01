@@ -1,11 +1,11 @@
 # 公开社交媒体账号内容分析器
 
-[![Version](https://img.shields.io/badge/version-0.9.10-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.9.11-blue.svg)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.9-blue.svg)](pyproject.toml)
 
 面向具体公开账号、创作者和品牌号的 Agent Skill。它把公开资料和内容采集为可审计的不可变产物，再生成指标、分类输入与报告；未知字段保持 `null`，受限任务保留已有证据并明确范围。
 
-> 当前实现与未关闭门禁已于 2026-11-15 重新核对，见 [审查记录](docs/acceptance/repository-audit-2026-11-15.md) 与 [ROADMAP.md](ROADMAP.md)。本次仅更新文档，不代表重新通过全量测试、发布新版包或完成线上验收。微博 Cookie 重定向与 Cookie 分支浏览器禁用策略仍有待修复问题，使用会话能力前请阅读该记录。
+> 当前分支 0.9.11 已补修 Cookie 传输与浏览器禁用策略；离线回归及仍未完成的真实环境门禁见 [ROADMAP.md](ROADMAP.md)。[2026-11-15 审查](docs/acceptance/repository-audit-2026-11-15.md) 保留当时的缺陷证据；分支验证不代表已发布新版或完成在线采集验收。
 
 ## 能力与边界
 
@@ -13,7 +13,7 @@
 | --- | --- | --- |
 | B站 | P0，正式发布门未全部关闭 | 公开主页、分页、指标、受限后有界重试；可选用户授权会话 |
 | 抖音 | P0（条件支持） | SSR/临时浏览器、账号本人 OpenAPI、公开索引降级；各来源分别验收 |
-| 微博 | P1（实验性支持） | 公开 AJAX，默认启用；会话传输隔离待修复 |
+| 微博 | P1（实验性支持） | 公开 AJAX，默认启用；携带 Cookie 时拒绝重定向 |
 | 小红书 | P1（实验性支持） | 现代/旧版主页状态批量解析；匿名卡片缺作品 ID 时保留为 `PARTIAL` 样本；可选 Cookie 单次浏览器降级待实机验收 |
 
 P0/P1 是能力优先级，不是生产认证。受限任务记录停止原因并保留已采证据，不把空结果当成功。只有可信末页及覆盖合同成立时才能称为全量；显式最近 N 条可以完成本次限量请求，但不是全历史。`--all` 当前仅支持 B站/抖音，微博/小红书不能据此声明穷尽。
@@ -56,8 +56,6 @@ python3 skill/scripts/run_pipeline.py \
 
 Agent 查看已生成结果时，先读 `delivery-summary.json` 与 `final-response.md`，再按问题读取报告章节或对应作品证据。无需把 `analysis.json`、原始数据与 HTML 报告同时加载进上下文；模型阶段使用生成的紧凑输入与模板，完整覆盖和交付门仍按原合同验证。
 
-Agent 查看已生成结果时，先读 `delivery-summary.json` 与 `final-response.md`，再按问题读取报告章节或对应作品证据。无需把 `analysis.json`、原始数据与 HTML 报告同时加载进上下文；模型阶段使用生成的紧凑输入与模板，完整覆盖和交付门仍按原合同验证。
-
 ## 文档入口
 
 | 目的 | 文档 |
@@ -67,7 +65,7 @@ Agent 查看已生成结果时，先读 `delivery-summary.json` 与 `final-respo
 | 自动化、真实页面与发布前验证 | [TESTING.md](TESTING.md)、[当前门禁](ROADMAP.md) |
 | 正式 collection/final 工作流 | [workflow.md](skill/references/workflow.md)、[artifact-contract.md](skill/references/artifact-contract.md) |
 | 平台字段与限制 | [B站](skill/references/platforms/bilibili.md)、[抖音](skill/references/platforms/douyin.md)、[微博](skill/references/platforms/weibo.md)、[小红书](skill/references/platforms/xiaohongshu.md) |
-| Cookie 获取与授权交接 | [Cookie 指引](skill/references/cookie-guide.md)；先阅读当前审查记录的凭据风险 |
+| Cookie 获取与授权交接 | [Cookie 指引](skill/references/cookie-guide.md)；传输边界见 [安全模型](skill/references/security-model.md) |
 | 数据字段与状态枚举 | [collection-schema.md](skill/references/collection-schema.md)、[analysis-schema.md](skill/references/analysis-schema.md)、[exceptions.md](skill/references/exceptions.md) |
 | 当前源码审查与历史验收 | [2026-11-15 审查](docs/acceptance/repository-audit-2026-11-15.md)、[历史需求映射](docs/prd/需求实现状态与抖音能力边界.md)、[验收计划](docs/guides/prd-v1.0-acceptance-test-plan.md) |
 | 架构、发布与历史验收 | [docs/README.md](docs/README.md) |

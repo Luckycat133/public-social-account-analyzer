@@ -56,7 +56,7 @@ wheels = [
 
 [[package]]
 name = "public-social-account-analyzer"
-version = "0.9.10"
+version = "0.9.11"
 source = { virtual = "." }
 
 [package.dev-dependencies]

@@ -266,7 +266,7 @@ class Session:
         self._throttle()
         cookie = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
         cmd = [
-            "curl", "-sS", "--compressed",
+            "curl", "-q", "-sS", "--compressed",
             "--max-time", str(self.timeout),
             "-A", UA,
             "-H", f"Referer: {referer}",
@@ -277,15 +277,23 @@ class Session:
             "-H", "Sec-Fetch-Mode: cors",
             "-H", "Sec-Fetch-Site: cross-site",
         ]
+        stdin_kwargs = {}
         if cookie:
-            cmd += ["-b", cookie]
+            if any(ord(char) < 0x20 or ord(char) == 0x7F for char in cookie):
+                raise _TransportError(STOP_INTERNAL, "B站请求传输失败")
+            # curl config accepts quoted values with backslash/quote escaping.
+            # Keep credentials out of argv and avoid a temporary cookie file.
+            quoted_cookie = cookie.replace("\\", "\\\\").replace('"', '\\"')
+            stdin_kwargs["input"] = f'cookie = "{quoted_cookie}"\n'
+            cmd += ["--config", "-"]
         cmd.append(url)
         try:
             proc = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=self.timeout + 10
+                cmd, capture_output=True, text=True, timeout=self.timeout + 10,
+                **stdin_kwargs,
             )
         except subprocess.TimeoutExpired:
-            raise _TransportError(STOP_INTERNAL, "B站请求传输超时")
+            raise _TransportError(STOP_INTERNAL, "B站请求传输超时") from None
         if proc.returncode != 0:
             raise _TransportError(STOP_INTERNAL, "B站请求传输失败")
         return proc.stdout

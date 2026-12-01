@@ -31,6 +31,7 @@ from typing import Any
 from ._constants import BEIJING_TZ, PUBLIC_LIMIT_DEFAULT, validate_public_limit
 from ._utils import now_iso as _now_iso
 from ._utils import parse_int as _int
+from ._cookie_http import open_platform_request
 from .base import BaseCollector  # 适配 scripts/collectors 作为 sys.path 入口
 from .platform_cookies import cookie_header as _cookie_header
 from .url_policy import canonical_item_url, canonical_profile_url
@@ -110,13 +111,11 @@ def _http_get_text(
         headers["Cookie"] = cookie_header
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with open_platform_request(req, platform=PLATFORM, timeout=15) as resp:
             return resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
-        # 401/403 → 登录墙或验证码，立即停止。302/405 are normal redirect
-        # responses (weibo.com/<name> → /u/<uid>; urllib follows 30x by
-        # default) and must not be misclassified as LOGIN_REQUIRED — that
-        # would block every name-based URL on the first redirect.
+        # 401/403 are login/protection signals. Rejected Cookie redirects
+        # have unknown destinations and must not imply LOGIN_REQUIRED.
         if e.code in (401, 403):
             raise WeiboError(LOGIN_REQUIRED, f"微博要求登录/验证码 (HTTP {e.code}): {url}")
         if e.code == 429:

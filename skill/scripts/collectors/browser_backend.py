@@ -628,7 +628,7 @@ class BrowserSession:
             )
 
     def set_cookie_records(self, records: tuple[dict[str, Any], ...]) -> None:
-        """Inject prevalidated user-session cookies before the first navigation."""
+        """Inject prevalidated platform cookies for this HTTPS-only session."""
         for record in records:
             params = {
                 key: record[key]
@@ -641,6 +641,9 @@ class BrowserSession:
                     "httpOnly",
                 )
             }
+            # All authorized callers target HTTPS platforms; never permit a
+            # non-Secure export to accompany a later same-domain HTTP redirect.
+            params["secure"] = True
             result = self._send_cdp("Network.setCookie", params)
             if result.get("success") is not True:
                 raise BrowserError("用户授权 Cookie 无法注入临时浏览器会话")

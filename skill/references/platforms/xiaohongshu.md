@@ -67,3 +67,5 @@ python3 scripts/collect.py "https://www.xiaohongshu.com/user/profile/<user_id>" 
 空值、指标映射与安全停止。真实匿名主页已验证可一次解析公开资料和一批卡片；正式提升成熟度前
 仍需至少两个账号完成人工字段抽查、Cookie 正向验收、受限页面和四类输出检查。页面结构变化后
 应立即停用或修复适配器，而不是补造字段。
+
+直接 HTTP 请求携带 Cookie 时，仅允许平台根域及 `www` 的 HTTPS 首跳，拒绝所有重定向（含同源跳转），按 `ACCESS_RESTRICTED` 停止；匿名请求的原重定向行为不变。

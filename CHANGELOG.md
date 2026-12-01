@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+## [0.9.11] - 2026-12-01
+
+- 将业务洞察证据、模板及结果合同提取到 `analysis/business.py`，保留原 `analyze` 导入接口；复用微博/小红书 Cookie 请求头组装。
+- 微博/小红书携带 Cookie 的 HTTP 请求限定为平台 HTTPS 首跳，拒绝全部重定向；匿名行为保持原合同。B站 curl 禁用隐式 curlrc，Cookie 经 stdin 传入、不进入进程参数；临时浏览器注入的授权 Cookie 强制 Secure。
+- 统一三平台浏览器策略装配；显式或缓存 Cookie 不再覆盖禁用开关，保留无全局设置时的平台默认值。
+- 同步架构、平台与安全说明，纠正 Skill 的微博启用方式及 OAuth 入口，移除 README 重复段落。
+
 ## [0.9.10] - 2026-11-29
 
 - 修复现有 wheel 遗漏运行时版本、合同和报告模板的问题，收窄包发现以排除评测夹具；CI 在仓库之外安装 wheel 并使用 Python 3.9 运行离线管线。正式 Agent Skill 继续通过 `.skill` 安装。

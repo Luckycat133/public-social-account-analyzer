@@ -146,3 +146,5 @@ c.supports("https://weibo.com/u")               # False（占位路径）
 c.supports("https://weibo.com/search/")          # False（非账号主页）
 c.ENABLED                                        # True（P1 默认启用）
 ```
+
+直接 HTTP 请求携带 Cookie 时，仅允许平台根域及 `www` 的 HTTPS 首跳，拒绝所有重定向（含同源跳转），按 `ACCESS_RESTRICTED` 停止；匿名请求的原重定向行为不变。

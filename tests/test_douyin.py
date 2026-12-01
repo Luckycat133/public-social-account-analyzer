@@ -1368,22 +1368,24 @@ def test_no_browser_policy_overrides_bilibili_legacy_env(monkeypatch):
     assert douyin.browser_fallback is False
 
 
-def test_run_passes_explicit_no_policy_to_both_browser_collectors(monkeypatch):
+def test_run_passes_explicit_no_policy_to_all_browser_collectors(monkeypatch):
     """`--no-browser-fallback` is represented by run(..., False) globally."""
     import collect
 
     captured = {}
 
-    def load(*, douyin_browser_fallback=True, bilibili_browser_fallback=None):
+    def load(*, douyin_browser_fallback=True, bilibili_browser_fallback=None,
+             xiaohongshu_browser_fallback=True):
         captured["douyin"] = douyin_browser_fallback
         captured["bilibili"] = bilibili_browser_fallback
+        captured["xiaohongshu"] = xiaohongshu_browser_fallback
         return []
 
     monkeypatch.setenv("BILIBILI_BROWSER_FALLBACK", "1")
     monkeypatch.setattr(collect, "_load_adapters", load)
 
     assert collect.run(ACCOUNT_URL, browser_fallback=False) == 2
-    assert captured == {"douyin": False, "bilibili": False}
+    assert captured == {"douyin": False, "bilibili": False, "xiaohongshu": False}
 
 
 def test_positive_cli_policy_does_not_permanently_mutate_environment(monkeypatch):

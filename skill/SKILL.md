@@ -29,7 +29,7 @@ collection 与 analysis 输出目录都是 create-only；不覆盖、清空或�
 | --- | --- |
 | B站 | [bilibili.md](references/platforms/bilibili.md)：公共采集、 有界完整采集、可选授权会话；medialist / WBI arc-search，平台保护即停止。 |
 | 抖音 | [douyin.md](references/platforms/douyin.md)：公开 HTTP/SSR/临时浏览器、本人 OpenAPI 和公开索引为独立的条件支持路径，不得互相冒充；OpenAPI 需要独立授权。 |
-| 微博 | [weibo.md](references/platforms/weibo.md)：`WEIBO_COLLECTOR_ENABLED=1` 显式启用。 |
+| 微博 | [weibo.md](references/platforms/weibo.md)：默认启用，`WEIBO_COLLECTOR_ENABLED=0` 显式关闭。 |
 | 小红书 | [xiaohongshu.md](references/platforms/xiaohongshu.md)：公开卡片可能缺 views 或作品 URL，不能补造。 |
 | 公众号等无专用采集器 | 使用已核验公开主页、作品或用户导出；手工保留来源和覆盖，不冒称脚本采集成功。 |
 
