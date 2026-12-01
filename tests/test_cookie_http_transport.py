@@ -116,8 +116,17 @@ def test_anonymous_requests_keep_default_redirect_behavior(module, url, error_ty
     seen, replies = wire
     target = "http://untrusted.invalid/anonymous"
     replies.append((code, target, b""))
-    assert module._http_get_text(url) == "ok"
-    assert seen == [(url, None), (target, None)]
+    # Python 3.9/3.10 do not implement 308 redirects; preserve that existing
+    # anonymous error as well as the supported redirects on each runtime.
+    if code == 308 and not hasattr(urllib.request.HTTPRedirectHandler, "http_error_308"):
+        with pytest.raises(error_type) as raised:
+            module._http_get_text(url)
+        assert raised.value.stop_reason == module.ACCESS_RESTRICTED
+        assert "HTTP 308" in str(raised.value)
+        assert seen == [(url, None)]
+    else:
+        assert module._http_get_text(url) == "ok"
+        assert seen == [(url, None), (target, None)]
 
 
 @pytest.mark.parametrize("module,url,error_type", _PLATFORMS)
