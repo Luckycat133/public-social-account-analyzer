@@ -32,6 +32,7 @@ from ._constants import BEIJING_TZ, PUBLIC_LIMIT_DEFAULT, validate_public_limit
 from ._utils import now_iso as _now_iso
 from ._utils import parse_int as _int
 from .base import BaseCollector  # 适配 scripts/collectors 作为 sys.path 入口
+from .platform_cookies import cookie_header as _cookie_header
 from .url_policy import canonical_item_url, canonical_profile_url
 
 # P1 平台默认启用；环境变量只允许显式关闭，不能让未设置时静默失效。
@@ -100,18 +101,6 @@ class WeiboError(RuntimeError):
 # ---------------------------------------------------------------------------
 # 网络层（best-effort，合规：不绕过登录 / 验证码 / 频控）
 # ---------------------------------------------------------------------------
-def _cookie_header(cookie_records: tuple[dict[str, Any], ...]) -> str | None:
-    """Build one in-memory Cookie header without logging credential values."""
-    values = [
-        f"{record['name']}={record['value']}"
-        for record in cookie_records
-        if isinstance(record, dict)
-        and isinstance(record.get("name"), str)
-        and isinstance(record.get("value"), str)
-    ]
-    return "; ".join(values) or None
-
-
 def _http_get_text(
     url: str, cookie_records: tuple[dict[str, Any], ...] = ()
 ) -> str:

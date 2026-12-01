@@ -18,6 +18,7 @@ from typing import Any
 from ._constants import BEIJING_TZ, PUBLIC_LIMIT_DEFAULT, validate_public_limit
 from ._utils import extract_hashtags, now_iso, parse_int, ts_to_iso
 from .base import BaseCollector
+from .platform_cookies import cookie_header as _cookie_header
 from .url_policy import canonical_item_url, canonical_profile_url
 
 
@@ -58,18 +59,6 @@ class XiaohongshuError(RuntimeError):
     def __init__(self, stop_reason: str, message: str):
         super().__init__(f"[{stop_reason}] {message}")
         self.stop_reason = stop_reason
-
-
-def _cookie_header(cookie_records: tuple[dict[str, Any], ...]) -> str | None:
-    """Build one in-memory Cookie header without persisting session values."""
-    values = [
-        f"{record['name']}={record['value']}"
-        for record in cookie_records
-        if isinstance(record, dict)
-        and isinstance(record.get("name"), str)
-        and isinstance(record.get("value"), str)
-    ]
-    return "; ".join(values) or None
 
 
 def _http_get_text(

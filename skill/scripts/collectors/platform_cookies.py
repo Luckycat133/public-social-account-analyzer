@@ -21,6 +21,18 @@ class PlatformCookieError(ValueError):
     """A Cookie export is unusable; errors never contain credential values."""
 
 
+def cookie_header(cookie_records: tuple[dict[str, Any], ...]) -> str | None:
+    """Build one in-memory header without logging or persisting Cookie values."""
+    values = [
+        f"{record['name']}={record['value']}"
+        for record in cookie_records
+        if isinstance(record, dict)
+        and isinstance(record.get("name"), str)
+        and isinstance(record.get("value"), str)
+    ]
+    return "; ".join(values) or None
+
+
 def _matches_domain(value: str, allowed_domain: str) -> bool:
     domain = value.lstrip(".").lower()
     return domain == allowed_domain or domain.endswith(f".{allowed_domain}")
