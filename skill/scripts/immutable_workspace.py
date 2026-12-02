@@ -34,6 +34,15 @@ _COMMIT_INDETERMINATE_MESSAGE = (
 )
 DEFAULT_MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 
+COLLECTION_ARTIFACTS = frozenset({
+    "source/profile.json",
+    "source/posts.jsonl",
+    "source/comments.jsonl",
+    "normalized-posts.csv",
+    "task.json",
+    "collection-report.md",
+})
+
 ANALYSIS_REQUIRED_ARTIFACTS = frozenset(
     {
         "source/profile.json",

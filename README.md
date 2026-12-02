@@ -1,11 +1,11 @@
 # 公开社交媒体账号内容分析器
 
-[![Version](https://img.shields.io/badge/version-0.9.11-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.9.12-blue.svg)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.9-blue.svg)](pyproject.toml)
 
 面向具体公开账号、创作者和品牌号的 Agent Skill。它把公开资料和内容采集为可审计的不可变产物，再生成指标、分类输入与报告；未知字段保持 `null`，受限任务保留已有证据并明确范围。
 
-> 当前分支 0.9.11 已补修 Cookie 传输与浏览器禁用策略；离线回归及仍未完成的真实环境门禁见 [ROADMAP.md](ROADMAP.md)。[2026-11-15 审查](docs/acceptance/repository-audit-2026-11-15.md) 保留当时的缺陷证据；分支验证不代表已发布新版或完成在线采集验收。
+> 当前分支 0.9.12 对有界采集结果核验 manifest、文件身份和摘要，保留提交不确定的退出码 4；此前 Cookie 传输与浏览器禁用策略保持；离线回归及仍未完成的真实环境门禁见 [ROADMAP.md](ROADMAP.md)。[2026-11-15 审查](docs/acceptance/repository-audit-2026-11-15.md) 保留当时的缺陷证据；分支验证不代表已发布新版或完成在线采集验收。
 
 ## 能力与边界
 

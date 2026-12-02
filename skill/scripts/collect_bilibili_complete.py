@@ -10,7 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from bounded_attempt_runner import AttemptRunResult, run_bounded_attempts
+from bounded_attempt_runner import (
+    AttemptCommitIndeterminate, AttemptRunResult, run_bounded_attempts,
+)
 from collectors._constants import (
     PUBLIC_ALL_DEFAULT_MAX_ITEMS,
     validate_public_all_max_items,
@@ -154,6 +156,9 @@ def main(argv: list[str] | None = None) -> int:
             include_comments=args.comments,
             bilibili_cookie_file=args.bilibili_cookie_file,
         )
+    except AttemptCommitIndeterminate as exc:
+        print(f"[INDETERMINATE] {exc}", file=sys.stderr)
+        return 4
     except ValueError as exc:
         print(f"[FAILED] {exc}", file=sys.stderr)
         return 2

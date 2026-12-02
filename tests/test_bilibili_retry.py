@@ -18,19 +18,22 @@ def _write_task(
     platform_response_code: int | None = None,
     diagnostic_code: str | None = None,
 ):
-    path.mkdir(parents=True)
-    (path / "task.json").write_text(
-        json.dumps({
-            "task_status": status,
-            "stop_reason": reason,
-            "platform_response_code": platform_response_code,
-            "diagnostic_code": diagnostic_code,
-            "collected_count": collected_count,
-            "collection_coverage": {"is_exhaustive": exhaustive},
-        }),
-        encoding="utf-8",
-    )
-    (path / ".complete").write_text("sealed\n", encoding="utf-8")
+    from immutable_workspace import ImmutableWorkspace
+
+    reservation = ImmutableWorkspace.reserve(str(path), allowed_artifacts={"task.json"})
+    try:
+        with reservation.open_text("task.json") as handle:
+            json.dump({
+                'task_status': status,
+                'stop_reason': reason,
+                'platform_response_code': platform_response_code,
+                'diagnostic_code': diagnostic_code,
+                'collected_count': collected_count,
+                'collection_coverage': {'is_exhaustive': exhaustive},
+            }, handle)
+        reservation.commit()
+    finally:
+        reservation.close()
 
 
 def test_retries_restricted_attempts_with_fixed_backoff_and_new_directories(tmp_path):

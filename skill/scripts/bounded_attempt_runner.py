@@ -14,7 +14,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from immutable_workspace import WorkspaceError, ensure_container
+from immutable_workspace import (
+    COLLECTION_ARTIFACTS, VerifiedWorkspaceReader, WorkspaceError, ensure_container,
+)
 
 
 BACKOFF_SECONDS = (30, 60)
@@ -39,13 +41,19 @@ class AttemptCommandError(ValueError):
     """A child collection process could not be started safely."""
 
 
+class AttemptCommitIndeterminate(AttemptCommandError):
+    """A visible child commit could not be confirmed durable and verified."""
+
+
 def read_sealed_attempt_task(workspace: Path) -> Task:
-    """Read task metadata only after the workspace has been sealed."""
-    if not (workspace / ".complete").is_file():
-        return {}
+    """Read task metadata from an identity-bound, fully verified collection."""
     try:
-        value = json.loads((workspace / "task.json").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        with VerifiedWorkspaceReader.open(
+            str(workspace), allowed_artifacts=COLLECTION_ARTIFACTS
+        ) as reader:
+            value = json.loads(reader.read("task.json").payload)
+            reader.verify_unchanged()
+    except (WorkspaceError, OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {}
     return value if isinstance(value, dict) else {}
 
@@ -94,10 +102,16 @@ def run_bounded_attempts(
         if workspace.exists():
             raise ValueError(f"attempt workspace already exists: {workspace}")
         try:
-            runner(build_command(workspace))
+            returncode = runner(build_command(workspace))
         except OSError as exc:
             raise AttemptCommandError("collection attempt command could not start") from exc
-        task = read_sealed_attempt_task(workspace)
+        if returncode == 4:
+            raise AttemptCommitIndeterminate(
+                "collection commit is indeterminate; preserve the attempt workspace and verify it before retrying"
+            )
+        task = read_sealed_attempt_task(workspace) if returncode in (0, 3) else {}
+        if returncode != 0 and is_success(task):
+            task = {}
         score = score_task(task, attempt)
         if score > selected_score:
             selected, selected_task, selected_score = workspace, task, score

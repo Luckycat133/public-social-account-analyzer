@@ -32,7 +32,7 @@ from task_contract import (
     new_task_id,
     validate_analysis_goal,
 )
-from csv_contract import serialize_csv_row
+from csv_contract import DEFAULT_COLLECTION_FIELDS, collect_csv_fieldnames, serialize_csv_row
 from execution_timing import ExecutionTimer
 from skill_metadata import skill_contract_sha256, skill_release
 
@@ -66,19 +66,7 @@ def _valid_credential(value: Any) -> bool:
 def _write_csv(
     posts: list[dict[str, Any]], reservation: ImmutableWorkspace
 ) -> None:
-    fields: list[str] = []
-    for post in posts:
-        for field in post:
-            if field not in fields:
-                fields.append(field)
-    if not fields:
-        fields = [
-            "post_id",
-            "post_url",
-            "title",
-            "published_at",
-            "collection_status",
-        ]
+    fields = collect_csv_fieldnames(posts) or list(DEFAULT_COLLECTION_FIELDS)
     with reservation.open_text("normalized-posts.csv", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()

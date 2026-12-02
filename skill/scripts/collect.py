@@ -67,7 +67,8 @@ from collectors.url_policy import (  # noqa: E402
     canonical_profile_url,
     sanitize_routing_url,
 )
-from immutable_workspace import (  # noqa: E402
+from immutable_workspace import (
+    COLLECTION_ARTIFACTS as _PUBLIC_ARTIFACTS,  # noqa: E402
     FORMAT as IMMUTABLE_WORKSPACE_FORMAT,
     ImmutableWorkspace,
     WorkspaceCapabilityError,
@@ -89,7 +90,10 @@ from task_contract import (  # noqa: E402
     resolve_profile_url,
     validate_analysis_goal,
 )
-from csv_contract import deserialize_csv_row, serialize_csv_row  # noqa: E402
+from csv_contract import (  # noqa: E402
+    DEFAULT_COLLECTION_FIELDS, collect_csv_fieldnames,
+    deserialize_csv_row, serialize_csv_row,
+)
 from execution_timing import ExecutionTimer  # noqa: E402
 from skill_metadata import skill_contract_sha256, skill_release  # noqa: E402
 from analysis.normalize import dedup_posts, to_bool_flag  # noqa: E402
@@ -290,14 +294,7 @@ def _write_csv(
     *,
     reservation: _WorkspaceReservation | None = None,
 ) -> None:
-    if posts:
-        keys: list[str] = []
-        for p in posts:
-            for k in p:
-                if k not in keys:
-                    keys.append(k)
-    else:
-        keys = ["post_id", "post_url", "title", "published_at", "collection_status"]
+    keys = collect_csv_fieldnames(posts) if posts else list(DEFAULT_COLLECTION_FIELDS)
     handle = (
         reservation.open_text(os.path.relpath(path, reservation.path), newline="")
         if reservation is not None
@@ -531,14 +528,6 @@ WorkspaceContractError = WorkspaceError
 ArtifactWriteError = WorkspaceWriteError
 _WorkspaceReservation = ImmutableWorkspace
 
-_PUBLIC_ARTIFACTS = frozenset({
-    "source/profile.json",
-    "source/posts.jsonl",
-    "source/comments.jsonl",
-    "normalized-posts.csv",
-    "task.json",
-    "collection-report.md",
-})
 _CHECKPOINT_ARTIFACTS = frozenset({
     "checkpoint.json",
     "source/posts.jsonl",

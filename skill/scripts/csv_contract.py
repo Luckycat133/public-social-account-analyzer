@@ -248,6 +248,16 @@ def serialize_csv_cell(column: str, value: Any) -> Any:
     return value
 
 
+DEFAULT_COLLECTION_FIELDS = (
+    "post_id", "post_url", "title", "published_at", "collection_status",
+)
+
+
+def collect_csv_fieldnames(rows: Iterable[Mapping[str, Any]]) -> list[str]:
+    """Keep first-seen column order without a repeated linear membership scan."""
+    return list(dict.fromkeys(field for row in rows for field in row))
+
+
 def serialize_csv_row(
     row: Mapping[str, Any], fieldnames: Iterable[str]
 ) -> dict[str, Any]:

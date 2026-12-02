@@ -10,7 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from bounded_attempt_runner import AttemptRunResult, run_bounded_attempts
+from bounded_attempt_runner import (
+    AttemptCommitIndeterminate, AttemptRunResult, run_bounded_attempts,
+)
 from collectors._constants import (
     PUBLIC_ALL_DEFAULT_MAX_ITEMS,
     PUBLIC_ALL_DEFAULT_MAX_SCROLLS,
@@ -166,6 +168,9 @@ def main(argv: list[str] | None = None) -> int:
             enrich_details=args.enrich_details,
             cookie_file=args.douyin_cookie_file,
         )
+    except AttemptCommitIndeterminate as exc:
+        print(f"[INDETERMINATE] {exc}", file=sys.stderr)
+        return 4
     except ValueError as exc:
         print(f"[FAILED] {exc}", file=sys.stderr)
         return 2

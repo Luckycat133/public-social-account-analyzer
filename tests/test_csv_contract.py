@@ -112,3 +112,36 @@ def test_safe_legacy_literal_depth_limit_is_inclusive(monkeypatch):
     assert _safe_legacy_literal("[[0]]") == [[0]]
     with pytest.raises(ValueError, match="complexity limits"):
         _safe_legacy_literal("[[[0]]]")
+
+
+@pytest.mark.parametrize("authorized", [False, True])
+@pytest.mark.parametrize("posts,expected_fields", [
+    ([], ["post_id", "post_url", "title", "published_at", "collection_status"]),
+    ([{"post_id": "1", "hashtags": ["one"], "views": 2},
+      {"views": 3, "title": "second", "post_id": "2"}],
+     ["post_id", "hashtags", "views", "title"]),
+])
+def test_collection_csv_writers_preserve_column_order_and_values(tmp_path, authorized, posts, expected_fields):
+    import csv
+    from immutable_workspace import ImmutableWorkspace
+
+    destination = tmp_path / "collection"
+    reservation = ImmutableWorkspace.reserve(str(destination), allowed_artifacts={"normalized-posts.csv"})
+    try:
+        if authorized:
+            from collect_douyin_authorized import _write_csv
+            _write_csv(posts, reservation)
+        else:
+            from collect import _write_csv
+            _write_csv(posts, str(destination / "normalized-posts.csv"), reservation=reservation)
+        with (destination / "normalized-posts.csv").open(newline="", encoding="utf-8") as handle:
+            reader = csv.DictReader(handle)
+            rows = list(reader)
+        assert reader.fieldnames == expected_fields
+        assert len(rows) == len(posts)
+        if rows:
+            assert rows[0]["hashtags"] == '["one"]'
+            assert rows[1]["title"] == "second"
+            assert rows[1]["hashtags"] == ""
+    finally:
+        reservation.close()
