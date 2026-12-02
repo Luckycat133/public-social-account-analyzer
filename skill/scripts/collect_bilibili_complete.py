@@ -12,6 +12,7 @@ from typing import Callable
 
 from bounded_attempt_runner import (
     AttemptCommitIndeterminate, AttemptRunResult, run_bounded_attempts,
+    attempt_succeeded as _attempt_succeeded,
 )
 from collectors._constants import (
     PUBLIC_ALL_DEFAULT_MAX_ITEMS,
@@ -35,15 +36,6 @@ def _is_retryable_attempt(task: dict) -> bool:
     return bool(
         task.get("stop_reason") in RETRYABLE_REASONS
         or task.get("platform_response_code") in RETRYABLE_PLATFORM_CODES
-    )
-
-
-def _attempt_succeeded(task: dict) -> bool:
-    coverage = task.get("collection_coverage")
-    coverage = coverage if isinstance(coverage, dict) else {}
-    return bool(
-        task.get("task_status") == "COMPLETED"
-        and coverage.get("is_exhaustive") is True
     )
 
 

@@ -58,6 +58,15 @@ def read_sealed_attempt_task(workspace: Path) -> Task:
     return value if isinstance(value, dict) else {}
 
 
+def attempt_succeeded(task: Task) -> bool:
+    coverage = task.get("collection_coverage")
+    coverage = coverage if isinstance(coverage, dict) else {}
+    return bool(
+        task.get("task_status") == "COMPLETED"
+        and coverage.get("is_exhaustive") is True
+    )
+
+
 def default_task_score(task: Task, attempt: int) -> tuple[int, int, int, int]:
     """Prefer evidence count, then usable status, then exhaustive coverage."""
     coverage = task.get("collection_coverage")

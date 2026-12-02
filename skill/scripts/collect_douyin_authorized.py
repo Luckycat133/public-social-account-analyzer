@@ -12,7 +12,9 @@ import sys
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
 
-from collectors.douyin_openapi import DouyinOpenAPIClient, DouyinOpenAPIError
+from collectors.douyin_openapi import (
+    DouyinOpenAPIClient, DouyinOpenAPIError, _valid_credential,
+)
 from collectors.url_policy import canonical_profile_url
 from immutable_workspace import (
     ImmutableWorkspace,
@@ -52,15 +54,6 @@ _AUTHORIZED_ARTIFACTS = frozenset({
     "task.json",
     "collection-report.md",
 })
-
-
-def _valid_credential(value: Any) -> bool:
-    return (
-        type(value) is str
-        and bool(value)
-        and value.isprintable()
-        and not any(character.isspace() for character in value)
-    )
 
 
 def _write_csv(
