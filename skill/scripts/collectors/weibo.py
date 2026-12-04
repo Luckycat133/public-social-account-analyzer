@@ -193,7 +193,7 @@ def _published_precision(value: Any, parsed: str | None) -> str:
     ):
         return "datetime"
     if re.fullmatch(
-        r"[A-Za-z]{3} [A-Za-z]{3} [0-9]{1,2} \d{2}:\d{2}:\d{2} [+-]\d{4} \Y".replace(r"\Y", r"\d{4}"),
+        r"[A-Za-z]{3} [A-Za-z]{3} [0-9]{1,2} \d{2}:\d{2}:\d{2} [+-]\d{4} \d{4}",
         value,
     ):
         return "datetime"
