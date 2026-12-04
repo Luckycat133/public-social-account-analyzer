@@ -15,6 +15,17 @@ from collectors._constants import PUBLIC_ALL_DEFAULT_MAX_ITEMS
 from immutable_workspace import (
     COLLECTION_ARTIFACTS, VerifiedWorkspaceReader, WorkspaceError, ensure_container,
 )
+from task_contract import (
+    LABEL_MISSING,
+    LABEL_UNKNOWN,
+    STOP_REASONS,
+    TASK_STATUSES,
+    safe_diagnostic_code,
+    safe_platform_response_code,
+    safe_stop_reason_label,
+    safe_task_status_label,
+    strict_json_loads,
+)
 
 
 BACKOFF_SECONDS = (30, 60)
@@ -62,15 +73,26 @@ class AttemptCommitIndeterminate(AttemptCommandError):
     """A visible child commit could not be confirmed durable and verified."""
 
 
+def _nonneg_int(value: object) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
 def read_sealed_attempt_task(workspace: Path) -> Task:
     """Read task metadata from an identity-bound, fully verified collection."""
     try:
         with VerifiedWorkspaceReader.open(
             str(workspace), allowed_artifacts=COLLECTION_ARTIFACTS
         ) as reader:
-            value = json.loads(reader.read("task.json").payload)
+            value = strict_json_loads(reader.read("task.json").payload.decode("utf-8"))
             reader.verify_unchanged()
-    except (WorkspaceError, OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (
+        WorkspaceError,
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        RecursionError,
+    ):
         return {}
     return value if isinstance(value, dict) else {}
 
@@ -88,28 +110,28 @@ def default_task_score(task: Task, attempt: int) -> tuple[int, int, int, int]:
     """Prefer evidence count, then usable status, then exhaustive coverage."""
     coverage = task.get("collection_coverage")
     coverage = coverage if isinstance(coverage, dict) else {}
-    count = task.get("collected_count")
-    count = count if type(count) is int and count >= 0 else 0
     return (
-        count,
-        {"COMPLETED": 2, "PARTIAL": 1}.get(task.get("task_status"), 0),
+        _nonneg_int(task.get("collected_count")),
+        {"COMPLETED": 2, "PARTIAL": 1}.get(task.get("task_status"), 0),  # type: ignore[arg-type]
         int(coverage.get("is_exhaustive") is True),
         -attempt,
     )
 
 
-def _opt_str(value: object) -> str | None:
-    return value if isinstance(value, str) or value is None else str(value)
+def _safe_optional_enum(value: object, allowed: frozenset[str]) -> str | None:
+    if value is None:
+        return None
+    return value if isinstance(value, str) and value in allowed else LABEL_UNKNOWN
 
 
 def to_retry_result(
     result: AttemptRunResult, *, include_diagnostic: bool = False
 ) -> RetryResult | DiagnosticRetryResult:
     task = result.selected_task
-    stop = None if result.success else _opt_str(task.get("stop_reason"))
-    status = "COMPLETED" if result.success else _opt_str(task.get("task_status"))
+    stop = None if result.success else _safe_optional_enum(task.get("stop_reason"), STOP_REASONS)
+    status = "COMPLETED" if result.success else _safe_optional_enum(task.get("task_status"), TASK_STATUSES)
     if include_diagnostic:
-        diag = None if result.success else _opt_str(task.get("diagnostic_code"))
+        diag = None if result.success else safe_diagnostic_code(task.get("diagnostic_code"))
         return DiagnosticRetryResult(
             result.success, result.attempt_count, result.selected_workspace, stop, diag, status
         )
@@ -128,17 +150,22 @@ def log_attempt_summary(
 ) -> None:
     coverage = task.get("collection_coverage")
     coverage = coverage if isinstance(coverage, dict) else {}
-    code = task.get("platform_response_code")
+    status_label = safe_task_status_label(task.get("task_status"))
+    if status_label == LABEL_MISSING:
+        status_label = "INVALID"
+    stop_label = safe_stop_reason_label(task.get("stop_reason"))
+    diag_label = safe_diagnostic_code(task.get("diagnostic_code")) or "null"
+    code = safe_platform_response_code(task.get("platform_response_code"))
     line = (
         f"attempt={attempt}/{max_attempts} workspace={workspace} "
-        f"task_status={task.get('task_status') or 'INVALID'} "
-        f"stop_reason={task.get('stop_reason') or 'null'} "
-        f"diagnostic_code={task.get('diagnostic_code') or 'null'} "
-        f"platform_response_code={code if type(code) is int else 'null'} "
+        f"task_status={status_label} "
+        f"stop_reason={stop_label} "
+        f"diagnostic_code={diag_label} "
+        f"platform_response_code={code if code is not None else 'null'} "
         f"is_exhaustive={str(coverage.get('is_exhaustive') is True).lower()}"
     )
     if include_collected_count:
-        line += f" collected_count={task.get('collected_count') or 0}"
+        line += f" collected_count={_nonneg_int(task.get('collected_count'))}"
     print(line)
 
 
@@ -202,20 +229,27 @@ def report_complete_cli_result(
         print(f"[OK] selected_workspace={result.selected_workspace}")
         return 0
     diag = (
-        f" diagnostic_code={getattr(result, 'diagnostic_code', None) or 'null'}"
+        f" diagnostic_code={safe_diagnostic_code(getattr(result, 'diagnostic_code', None)) or 'null'}"
         if include_diagnostic
         else ""
     )
     if result.task_status == "PARTIAL":
+        stop_label = safe_stop_reason_label(result.stop_reason)
         print(
             f"[PARTIAL] selected_workspace={result.selected_workspace} "
-            f"task_status=PARTIAL stop_reason={result.stop_reason or 'null'}{diag}"
+            f"task_status=PARTIAL stop_reason={stop_label}{diag}"
         )
         return 0
+    status_label = safe_task_status_label(result.task_status)
+    if status_label == LABEL_MISSING:
+        status_label = "INVALID"
+    stop_label = safe_stop_reason_label(result.stop_reason)
+    if stop_label == LABEL_MISSING:
+        stop_label = "INVALID"
     print(
         f"[FAILED] selected_workspace={result.selected_workspace} "
-        f"task_status={result.task_status or 'INVALID'} "
-        f"stop_reason={result.stop_reason or 'INVALID'}{diag}",
+        f"task_status={status_label} "
+        f"stop_reason={stop_label}{diag}",
         file=sys.stderr,
     )
     return 3

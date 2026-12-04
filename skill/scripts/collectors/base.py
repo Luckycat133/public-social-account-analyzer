@@ -5,6 +5,20 @@ from datetime import datetime, timezone
 from typing import Any
 
 
+class CollectorError(Exception):
+    """Base structured failure carrying a safe ``stop_reason``."""
+
+    stop_reason: str
+
+
+class StopReasonRuntimeError(CollectorError, RuntimeError):
+    """RuntimeError-compatible collector failure formatted as ``[STOP_REASON] msg``."""
+
+    def __init__(self, stop_reason: str, message: str):
+        RuntimeError.__init__(self, f"[{stop_reason}] {message}")
+        self.stop_reason = stop_reason
+
+
 class BaseCollector(ABC):
     platform: str
 
@@ -14,14 +28,7 @@ class BaseCollector(ABC):
 
     @abstractmethod
     def check_access(self, url: str) -> dict[str, Any]:
-        """Return access status without bypassing protection.
-
-        Successful checks must return at least ``accessible=True``. ``status``
-        is an optional platform-specific detail. Failed checks must return
-        ``accessible=False`` and a concrete ``stop_reason``; adapters may
-        raise their structured error type for failures that cannot be
-        represented as a response.
-        """
+        """Return access status without bypassing protection."""
 
     @abstractmethod
     def collect_profile(self, url: str) -> dict[str, Any]:
@@ -52,18 +59,12 @@ class BaseCollector(ABC):
         """Return sanitized task-level coverage metadata, when available."""
         return {}
 
-    def _canon_status(self, cs) -> str:
-        """Canonicalize a raw collection_status string to the unified enum.
-
-        Raw builders emit "ok" for a successfully collected post; the unified
-        schema (collection-schema.md §9.3) uses "SUCCESS"/"PARTIAL"/"FAILED"/"DELETED"/
-        "RESTRICTED". Missing or invalid input is untrusted and therefore becomes
-        ``PARTIAL`` rather than an invented success.
-        """
+    def _canon_status(self, cs: Any) -> str:
+        """Canonicalize a raw collection_status string to the unified enum."""
         return self._canon_status_with_source(cs)[0]
 
     @staticmethod
-    def _canon_status_with_source(cs) -> tuple[str, str]:
+    def _canon_status_with_source(cs: Any) -> tuple[str, str]:
         if cs is None or (isinstance(cs, str) and not cs.strip()):
             return "PARTIAL", "inferred_missing"
         s = str(cs).strip().lower()
@@ -79,24 +80,34 @@ class BaseCollector(ABC):
             return "RESTRICTED", "declared"
         return "PARTIAL", "inferred_invalid"
 
+    @classmethod
+    def resolve_status_contract(
+        cls, raw_status: Any, supplied_source: Any = None
+    ) -> tuple[str, str]:
+        """Resolve canonical ``(collection_status, collection_status_source)``."""
+        status, derived_source = cls._canon_status_with_source(raw_status)
+        if (
+            derived_source == "declared"
+            and (
+                supplied_source == "declared"
+                or (
+                    status == "PARTIAL"
+                    and supplied_source in {"inferred_missing", "inferred_invalid"}
+                )
+            )
+        ):
+            return status, supplied_source
+        return status, derived_source
+
     def normalize_profile(self, raw: dict) -> dict:
-        """Map a platform-specific raw profile dict to the unified Profile schema.
-
-        Carries over known Profile fields when present; optional fields default
-        to None when absent. Never invents metric values. Platform-specific
-        keys that cannot be generalized are preserved under platform_metrics.
-        """
+        """Map a platform-specific raw profile dict to the unified Profile schema."""
         now = datetime.now(timezone.utc).isoformat()
-
-        def visibility(field: str, present: bool) -> str:
-            return "visible" if present else "hidden"
-
         has_followers = raw.get("followers") is not None
         has_post_count = raw.get("post_count") is not None
 
         field_visibility = raw.get("field_visibility") or {
-            "followers": visibility("followers", has_followers),
-            "post_count": visibility("post_count", has_post_count),
+            "followers": "visible" if has_followers else "hidden",
+            "post_count": "visible" if has_post_count else "hidden",
         }
 
         known_keys = {
@@ -114,9 +125,6 @@ class BaseCollector(ABC):
             "field_visibility",
         }
         platform_metrics = dict(raw.get("platform_metrics") or {})
-        # Preserve any raw platform-specific keys not part of the unified schema.
-        # Skip internal/transient keys (prefixed with "_" or collection_status),
-        # which are collection metadata, never platform data.
         for key, value in raw.items():
             if key.startswith("_") or key == "collection_status":
                 continue
@@ -139,18 +147,7 @@ class BaseCollector(ABC):
         }
 
     def normalize_post(self, raw: dict) -> dict:
-        """Map a platform-specific raw post dict to the unified Post schema.
-
-        Preserves explicit boolean flags and leaves unknown flags as None,
-        defaults hashtags to [] and content_type to "other" when unknown.
-        Missing/invalid collection_status becomes auditable ``PARTIAL``. Interaction
-        metrics that the adapter actually supplied are passed through (views /
-        likes / comments / favorites / shares / coins / danmaku); when absent
-        they stay None — never invented. platform_metrics carries any
-        platform-specific keys the unified schema has no slot for (e.g.
-        partition), the same way normalize_profile does. Never raises on
-        missing mappings; unknown unified fields are left as None.
-        """
+        """Map a platform-specific raw post dict to the unified Post schema."""
         now = datetime.now(timezone.utc).isoformat()
 
         hashtags = raw.get("hashtags")
@@ -160,9 +157,6 @@ class BaseCollector(ABC):
             hashtags = [hashtags]
 
         content_type = raw.get("content_type") or "other"
-
-        # Standard interaction metrics the adapter may have supplied. Pass
-        # them through only when present; never invent a value.
         metric_fields = (
             "views",
             "likes",
@@ -175,24 +169,9 @@ class BaseCollector(ABC):
 
         platform_metrics = dict(raw.get("platform_metrics") or {})
         field_visibility = dict(raw.get("field_visibility") or {})
-        collection_status, derived_status_source = (
-            self._canon_status_with_source(raw.get("collection_status"))
+        collection_status, collection_status_source = self.resolve_status_contract(
+            raw.get("collection_status"), raw.get("collection_status_source")
         )
-        supplied_status_source = raw.get("collection_status_source")
-        if (
-            derived_status_source == "declared"
-            and (
-                supplied_status_source == "declared"
-                or (
-                    collection_status == "PARTIAL"
-                    and supplied_status_source
-                    in {"inferred_missing", "inferred_invalid"}
-                )
-            )
-        ):
-            collection_status_source = supplied_status_source
-        else:
-            collection_status_source = derived_status_source
 
         def public_boolean(field: str) -> bool | None:
             value = raw.get(field)

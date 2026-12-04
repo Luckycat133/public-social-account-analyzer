@@ -1,19 +1,11 @@
-"""采集器共享工具函数。
-
-聚合在 bilibili/douyin/weibo 三处重复实现的纯函数：
-- now_iso / parse_int / ts_to_iso / extract_hashtags
-
-签名以最通用的版本为准：
-- parse_int 采用 douyin._int 的实现（bool 拒绝、支持 '亿'/'万'/'+' 后缀）
-- ts_to_iso 采用 bilibili._to_iso 的实现（毫秒时间戳自动降级为秒）
-- extract_hashtags 采用 bilibili._extract_hashtags 的变参签名（weibo 传单参亦兼容）
-"""
+"""采集器共享纯工具函数。"""
 from __future__ import annotations
 
+import copy
 import math
 import re
 from datetime import datetime
-from typing import Any
+from typing import Any, Iterable
 
 from ._constants import BEIJING_TZ
 
@@ -24,14 +16,8 @@ def now_iso() -> str:
 
 
 def parse_int(v: Any) -> int | None:
-    """宽松数字解析：支持 '1.2万' / '3.4亿' / 纯数字 / '+' 后缀；失败返回 None。
-
-    - bool 类型不算整数（True != 1）
-    - None / 空字符串 / 无法解析时返回 None
-    """
-    if v is None:
-        return None
-    if isinstance(v, bool):
+    """宽松数字解析：支持 '1.2万' / '3.4亿' / 纯数字 / '+' 后缀；失败返回 None。"""
+    if v is None or isinstance(v, bool):
         return None
     if isinstance(v, (int, float)):
         return int(v) if math.isfinite(v) else None
@@ -57,10 +43,7 @@ def parse_int(v: Any) -> int | None:
 
 
 def ts_to_iso(ts: Any) -> str | None:
-    """Unix 时间戳 → 北京时间 ISO 8601；失败返回 None。
-
-    自动处理毫秒时间戳（>10000000000 时除以 1000）。
-    """
+    """Unix 时间戳 → 北京时间 ISO 8601；失败返回 None（毫秒自动降级为秒）。"""
     if not ts or isinstance(ts, bool):
         return None
     try:
@@ -73,11 +56,7 @@ def ts_to_iso(ts: Any) -> str | None:
 
 
 def extract_hashtags(*texts: Any) -> list[str]:
-    """从文本中按 #标签# 形式提取话题标签（去重保序）。
-
-    接受任意数量的文本参数；非字符串参数跳过。闭合 '#' 可选。
-    注：抖音使用 hashtag 结构化字段，应保留各自 _extract_hashtags 实现。
-    """
+    """从文本中按 #标签# 形式提取话题标签（去重保序）。"""
     tags: list[str] = []
     for t in texts:
         if not t or not isinstance(t, str):
@@ -86,3 +65,118 @@ def extract_hashtags(*texts: Any) -> list[str]:
             if m and m not in tags:
                 tags.append(m)
     return tags
+
+
+def optional_public_bool(value: Any) -> bool | None:
+    """解析公开布尔字段（兼容 bool / 0|1 / 'true'|'false'），未知保持 None。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"1", "true"}:
+            return True
+        if normalized in {"0", "false"}:
+            return False
+    return None
+
+
+def _parse_iso_instant(value: str) -> datetime | None:
+    s = value.strip()
+    if not s:
+        return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=BEIJING_TZ)
+
+
+def in_date_range(
+    published_at: Any,
+    date_range: tuple[str | None, str | None] | None,
+    *,
+    allow_unknown: bool = False,
+) -> bool:
+    """判断 ISO 时间字符串是否落在 ``(date_from, date_to)`` 区间内。"""
+    if not date_range:
+        return True
+    if not isinstance(published_at, str) or not published_at.strip():
+        return allow_unknown
+    start, end = date_range
+    pub_dt = _parse_iso_instant(published_at)
+    if start:
+        start_dt = _parse_iso_instant(start)
+        if pub_dt is not None and start_dt is not None:
+            if pub_dt < start_dt:
+                return False
+        elif published_at < start:
+            return False
+    if end:
+        end_dt = _parse_iso_instant(end)
+        if pub_dt is not None and end_dt is not None:
+            if pub_dt > end_dt:
+                return False
+        elif published_at > end:
+            return False
+    return True
+
+
+def visibility_map(
+    source: dict[str, Any], fields: Iterable[str]
+) -> dict[str, str]:
+    """按非 None 证据构造 visible/hidden 字段可见性映射（保留真实 0）。"""
+    return {
+        field: "visible" if source.get(field) is not None else "hidden"
+        for field in fields
+    }
+
+
+def dig(data: Any, *path: str) -> Any:
+    """安全按路径从嵌套字典取值；任一层缺失或非 dict 返回 None。"""
+    cur = data
+    for key in path:
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(key)
+    return cur
+
+
+def _is_missing_field_value(value: Any, *, treat_empty_dict_missing: bool) -> bool:
+    if value is None or value == "" or value == []:
+        return True
+    return bool(treat_empty_dict_missing and value == {})
+
+
+def merge_missing_dict(
+    target: dict[str, Any],
+    incoming: dict[str, Any],
+    *,
+    treat_empty_dict_missing: bool = False,
+) -> None:
+    """递归用 incoming 补齐 target 中的缺失字段，绝不覆盖已有可靠证据。"""
+    for key, value in incoming.items():
+        current = target.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            if treat_empty_dict_missing and not current and value:
+                target[key] = copy.deepcopy(value)
+            else:
+                merge_missing_dict(
+                    current,
+                    value,
+                    treat_empty_dict_missing=treat_empty_dict_missing,
+                )
+        elif (
+            key not in target
+            or _is_missing_field_value(
+                current, treat_empty_dict_missing=treat_empty_dict_missing
+            )
+        ) and not _is_missing_field_value(
+            value, treat_empty_dict_missing=treat_empty_dict_missing
+        ):
+            target[key] = copy.deepcopy(value)
+        elif key not in target and not treat_empty_dict_missing:
+            target[key] = copy.deepcopy(value)

@@ -1,8 +1,11 @@
-"""Shared public collection limits, stop reasons, and Douyin page states."""
+"""Shared public collection limits, stop reasons, coverage ledgers, and Douyin page states."""
+
+from __future__ import annotations
 
 import math
 import re
 from datetime import timedelta, timezone
+from typing import Any
 
 
 BEIJING_TZ = timezone(timedelta(hours=8))
@@ -18,7 +21,7 @@ PUBLIC_ALL_HARD_MAX_SECONDS = 14_400.0
 PUBLIC_ALL_HARD_MAX_SCROLLS = 20_000
 
 
-def validate_public_limit(value):
+def validate_public_limit(value: Any) -> int:
     """Return a valid limited-mode request without coercion or clamping."""
     if (
         isinstance(value, bool)
@@ -30,7 +33,7 @@ def validate_public_limit(value):
     return value
 
 
-def validate_public_all_max_items(value):
+def validate_public_all_max_items(value: Any) -> int:
     """Return an accepted bounded complete-collection item budget."""
     if (
         isinstance(value, bool)
@@ -44,7 +47,9 @@ def validate_public_all_max_items(value):
     return value
 
 
-def validate_public_all_budgets(max_items, max_seconds, max_scrolls):
+def validate_public_all_budgets(
+    max_items: Any, max_seconds: Any, max_scrolls: Any
+) -> tuple[int, float, int]:
     """Return accepted public ``--all`` budgets without silently changing them."""
     max_items = validate_public_all_max_items(max_items)
     if (
@@ -70,6 +75,7 @@ def validate_public_all_budgets(max_items, max_seconds, max_scrolls):
         )
     return max_items, float(max_seconds), max_scrolls
 
+
 STOP_LOGIN = "LOGIN_REQUIRED"
 STOP_VERIFICATION = "VERIFICATION_REQUIRED"
 STOP_ACCOUNT_UNAVAILABLE = "ACCOUNT_UNAVAILABLE"
@@ -93,6 +99,165 @@ DOUYIN_BROWSER_VISIBLE_RESTRICTION_MARKERS = {
 DOUYIN_BROWSER_VISIBLE_RESTRICTION_MARKER_VALUES = frozenset(
     DOUYIN_BROWSER_VISIBLE_RESTRICTION_MARKERS.values()
 )
+
+COLLECTION_COVERAGE_BROWSER_SOURCES = frozenset({
+    "none",
+    "network",
+    "dom",
+    "network+dom",
+})
+COLLECTION_COVERAGE_EVIDENCE_ACCESS = frozenset({
+    "anonymous_public",
+    "user_authorized_session",
+})
+COLLECTION_COVERAGE_SANITIZED_STOPS = frozenset({
+    "terminal_page",
+    "idle",
+    "timeout",
+    "repeated_cursor",
+    "max_items",
+    "max_scrolls",
+    "date_lower_bound",
+    "limit",
+})
+COLLECTION_COVERAGE_STOP_CONDITIONS = COLLECTION_COVERAGE_SANITIZED_STOPS | {
+    "repeated_zero_new_page",
+    "api_error",
+}
+BILIBILI_REGULAR_SOURCES = frozenset({"medialist", "arc", "search"})
+BILIBILI_DYNAMIC_STATUSES = frozenset({
+    "NOT_ATTEMPTED",
+    "UNAVAILABLE",
+    "OBSERVED",
+    STOP_LOGIN,
+    STOP_VERIFICATION,
+    STOP_ACCESS_RESTRICTED,
+    STOP_RATE_LIMITED,
+    STOP_PARSER_FAILED,
+    STOP_INTERNAL,
+})
+BILIBILI_DYNAMIC_STOP_CONDITIONS = frozenset({
+    "terminal_page",
+    "idle",
+    "repeated_cursor",
+    "max_items",
+    "date_lower_bound",
+})
+
+
+def sanitize_collection_coverage(
+    value: Any,
+    *,
+    include_bilibili: bool = False,
+    include_evidence_access: bool = False,
+) -> dict[str, Any]:
+    """Sanitize untrusted coverage metadata to the bounded schema allowlist."""
+    if not isinstance(value, dict):
+        return {}
+    clean: dict[str, Any] = {}
+    requested_all = value.get("requested_all") is True
+    terminal_observed = value.get("terminal_page_observed") is True
+    clean["requested_all"] = requested_all
+    clean["terminal_page_observed"] = terminal_observed
+
+    bool_keys: tuple[str, ...] = (
+        "browser_fallback_requested",
+        "browser_fallback_launched",
+        "page_context_fallback_used",
+        *(("dynamic_terminal_page_observed",) if include_bilibili else ()),
+    )
+    for key in bool_keys:
+        if type(value.get(key)) is bool:
+            clean[key] = value[key]
+
+    evidence_source = value.get("browser_evidence_source")
+    if evidence_source in COLLECTION_COVERAGE_BROWSER_SOURCES:
+        clean["browser_evidence_source"] = evidence_source
+
+    if include_evidence_access:
+        evidence_access = value.get("evidence_access")
+        if evidence_access in COLLECTION_COVERAGE_EVIDENCE_ACCESS:
+            clean["evidence_access"] = evidence_access
+
+    restriction_source = value.get("restriction_source")
+    restriction_marker = value.get("restriction_marker")
+    if (
+        restriction_source == DOUYIN_BROWSER_VISIBLE_RESTRICTION_SOURCE
+        and restriction_marker in DOUYIN_BROWSER_VISIBLE_RESTRICTION_MARKER_VALUES
+    ):
+        clean["restriction_source"] = restriction_source
+        clean["restriction_marker"] = restriction_marker
+
+    for key in (
+        "max_items",
+        "observed_page_count",
+        "observed_post_count",
+        "cursor_fingerprint_count",
+        "repeated_cursor_count",
+        "range_match_count",
+        "unknown_date_count",
+        "page_context_request_count",
+    ):
+        field_value = value.get(key)
+        if type(field_value) is int:
+            if key == "max_items":
+                if 1 <= field_value <= PUBLIC_ALL_HARD_MAX_ITEMS:
+                    clean[key] = field_value
+            else:
+                clean[key] = max(0, field_value)
+
+    if include_bilibili:
+        regular_source = value.get("regular_source")
+        if regular_source in BILIBILI_REGULAR_SOURCES:
+            clean["regular_source"] = regular_source
+        dynamic_status = value.get("dynamic_status")
+        if dynamic_status in BILIBILI_DYNAMIC_STATUSES:
+            clean["dynamic_status"] = dynamic_status
+        for key in ("regular_observed_count", "dynamic_observed_count"):
+            field_value = value.get(key)
+            if type(field_value) is int and field_value >= 0:
+                clean[key] = field_value
+
+    scroll_rounds = value.get("scroll_rounds")
+    if type(scroll_rounds) is int and 0 <= scroll_rounds <= PUBLIC_ALL_HARD_MAX_SCROLLS:
+        clean["scroll_rounds"] = scroll_rounds
+    max_scrolls = value.get("max_scrolls")
+    if type(max_scrolls) is int and 1 <= max_scrolls <= PUBLIC_ALL_HARD_MAX_SCROLLS:
+        clean["max_scrolls"] = max_scrolls
+    max_seconds = value.get("max_seconds")
+    if (
+        isinstance(max_seconds, (int, float))
+        and not isinstance(max_seconds, bool)
+        and math.isfinite(max_seconds)
+        and 0 < max_seconds <= PUBLIC_ALL_HARD_MAX_SECONDS
+    ):
+        clean["max_seconds"] = float(max_seconds)
+
+    stop_condition = value.get("stop_condition")
+    if isinstance(stop_condition, str) and stop_condition in COLLECTION_COVERAGE_SANITIZED_STOPS:
+        clean["stop_condition"] = stop_condition
+
+    if include_bilibili:
+        dynamic_stop = value.get("dynamic_stop_condition")
+        if dynamic_stop in BILIBILI_DYNAMIC_STOP_CONDITIONS:
+            clean["dynamic_stop_condition"] = dynamic_stop
+
+    clean["is_exhaustive"] = bool(
+        value.get("is_exhaustive") is True
+        and requested_all
+        and terminal_observed
+        and stop_condition == "terminal_page"
+    )
+    range_filter_applied = value.get("range_filter_applied") is True
+    range_match_count = clean.get("range_match_count")
+    clean["range_filter_applied"] = range_filter_applied
+    clean["range_no_match"] = bool(
+        value.get("range_no_match") is True
+        and range_filter_applied
+        and clean.get("observed_post_count", 0) > 0
+        and range_match_count == 0
+    )
+    return clean
 
 
 # Order is the public status priority.  Parser failure is deliberately absent:

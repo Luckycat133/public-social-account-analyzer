@@ -62,6 +62,7 @@ _BILIBILI_PROFILE_RE = re.compile(
 _BILIBILI_SHORT_RE = re.compile(
     r"https://b23\.tv/[A-Za-z0-9_-]+(?:[/?#].*)?\Z"
 )
+_DIAGNOSTIC_CODE_RE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 
 
 # Task status 枚举的单一来源。run_pipeline / collect / analyze 等模块必须从这里导入，
@@ -105,17 +106,7 @@ LabelLiteral = str  # 实际取值为 LABEL_MISSING | LABEL_UNKNOWN | STOP_REASO
 
 
 def safe_stop_reason_label(value: object) -> LabelLiteral:
-    """Render a stop_reason for diagnostic messages without leaking unknowns.
-
-    返回固定清洗后的字面量：
-    - None → LABEL_MISSING ("null")
-    - 在 STOP_REASONS 白名单内 → 原值
-    - 其他 → LABEL_UNKNOWN ("INVALID")
-
-    注意：LABEL_MISSING 仅作为消息渲染标记，**不**代表 STOP_REASONS 中存在名为 "null"
-    的合法停止原因。调用方若要把返回值当作合法枚举继续流转，必须显式忽略
-    LABEL_MISSING / LABEL_UNKNOWN。
-    """
+    """Render a stop_reason for diagnostic messages without leaking unknowns."""
     if value is None:
         return LABEL_MISSING
     if isinstance(value, str) and value in STOP_REASONS:
@@ -124,15 +115,32 @@ def safe_stop_reason_label(value: object) -> LabelLiteral:
 
 
 def safe_task_status_label(value: object) -> LabelLiteral:
-    """Render a task_status for diagnostic messages.
-
-    同 safe_stop_reason_label 的三态契约。
-    """
+    """Render a task_status for diagnostic messages."""
     if value is None:
         return LABEL_MISSING
     if isinstance(value, str) and value in TASK_STATUSES:
         return value
     return LABEL_UNKNOWN
+
+
+def is_valid_diagnostic_code(value: object) -> bool:
+    """Return whether ``value`` matches the safe uppercase diagnostic grammar."""
+    return isinstance(value, str) and _DIAGNOSTIC_CODE_RE.fullmatch(value) is not None
+
+
+def safe_diagnostic_code(value: object) -> str | None:
+    """Return ``value`` if it is a valid diagnostic code, otherwise None."""
+    return value if is_valid_diagnostic_code(value) else None  # type: ignore[return-value]
+
+
+def is_valid_platform_response_code(value: object) -> bool:
+    """Return whether ``value`` is a bounded non-boolean integer status code."""
+    return type(value) is int and -999_999 <= value <= 999_999
+
+
+def safe_platform_response_code(value: object) -> int | None:
+    """Keep a bounded numeric platform code without response text or headers."""
+    return value if is_valid_platform_response_code(value) else None  # type: ignore[return-value]
 
 
 class TaskContractError(ValueError):
@@ -197,13 +205,16 @@ def account_output_key(platform: str, canonical_url: str) -> str:
     return hashlib.sha256(material).hexdigest()[:12]
 
 
-
 class DuplicateJSONKeyError(ValueError):
     """Raised when a JSON object repeats a key."""
 
 
+class NonFiniteJSONConstantError(ValueError):
+    """Raised when JSON contains NaN, Infinity, or -Infinity."""
+
+
 def _reject_nonfinite_json_constant(value: str) -> object:
-    raise ValueError(f"non-standard numeric constant {value}")
+    raise NonFiniteJSONConstantError(f"non-standard numeric constant {value}")
 
 
 def _reject_duplicate_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -215,10 +226,36 @@ def _reject_duplicate_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, o
     return result
 
 
+def _has_lone_surrogate_str(value: str) -> bool:
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+
+
+def _contains_lone_surrogate(root: object) -> bool:
+    stack: list[object] = [root]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if _has_lone_surrogate_str(current):
+                return True
+        elif isinstance(current, list):
+            stack.extend(current)
+        elif isinstance(current, dict):
+            for key, item in current.items():
+                if isinstance(key, str) and _has_lone_surrogate_str(key):
+                    return True
+                stack.append(item)
+    return False
+
+
 def strict_json_loads(text: str) -> object:
-    """Parse JSON while rejecting NaN/Infinity constants and duplicate object keys."""
-    return json.loads(
+    """Parse JSON while rejecting NaN/Infinity, duplicate keys, and lone surrogates."""
+    if not isinstance(text, str):
+        raise TypeError("JSON input must be str")
+    parsed = json.loads(
         text,
         parse_constant=_reject_nonfinite_json_constant,
         object_pairs_hook=_reject_duplicate_json_pairs,
     )
+    if _contains_lone_surrogate(parsed):
+        raise ValueError("lone UTF-16 surrogate in JSON")
+    return parsed

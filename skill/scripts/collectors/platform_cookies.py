@@ -22,6 +22,39 @@ class PlatformCookieError(ValueError):
     """A Cookie export is unusable; errors never contain credential values."""
 
 
+class _DuplicateCookieJSONKeyError(ValueError):
+    """Internal marker for duplicate keys inside a Cookie JSON object."""
+
+
+def _has_unsafe_cookie_chars(value: str, *, reject_controls: bool = False) -> bool:
+    for char in value:
+        code = ord(char)
+        if 0xD800 <= code <= 0xDFFF:
+            return True
+        if reject_controls and (code < 0x20 or code == 0x7F):
+            return True
+    return False
+
+
+def _strict_cookie_json_loads(text: str) -> Any:
+    def reject_constant(constant: str) -> Any:
+        raise ValueError(constant)
+
+    def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, item in pairs:
+            if key in result:
+                raise _DuplicateCookieJSONKeyError(key)
+            result[key] = item
+        return result
+
+    return json.loads(
+        text,
+        parse_constant=reject_constant,
+        object_pairs_hook=reject_duplicate_keys,
+    )
+
+
 def cookie_header(cookie_records: tuple[dict[str, Any], ...]) -> str | None:
     """Build one in-memory header without logging or persisting Cookie values."""
     values = [
@@ -60,12 +93,20 @@ def _clean_record(
         not isinstance(cookie_value, str)
         or not cookie_value
         or len(cookie_value) > _MAX_COOKIE_VALUE_CHARS
-        or any(ord(char) < 0x20 or ord(char) == 0x7F for char in cookie_value)
+        or _has_unsafe_cookie_chars(cookie_value, reject_controls=True)
     ):
         raise error_type("Cookie 文件包含无效值")
-    if not isinstance(domain, str) or not _matches_domain(domain, allowed_domain):
+    if (
+        not isinstance(domain, str)
+        or _has_unsafe_cookie_chars(domain, reject_controls=True)
+        or not _matches_domain(domain, allowed_domain)
+    ):
         raise error_type(domain_error_message)
-    if not isinstance(path, str) or not path.startswith("/"):
+    if (
+        not isinstance(path, str)
+        or not path.startswith("/")
+        or _has_unsafe_cookie_chars(path, reject_controls=True)
+    ):
         raise error_type("Cookie 文件包含无效路径")
     if type(secure) is not bool or type(http_only) is not bool:
         raise error_type("Cookie 文件包含无效属性")
@@ -79,6 +120,54 @@ def _clean_record(
     }
 
 
+def _deduplicate_records(
+    records: list[dict[str, Any]], *, error_type: type[ValueError]
+) -> list[dict[str, Any]]:
+    if not records or len(records) > _MAX_COOKIE_COUNT:
+        raise error_type("Cookie 记录数量无效")
+    names: set[str] = set()
+    clean: list[dict[str, Any]] = []
+    for record in records:
+        if record["name"] in names:
+            raise error_type("Cookie 文件包含重复名称")
+        names.add(record["name"])
+        clean.append(record)
+    return clean
+
+
+_SINGLE_COOKIE_RECORD_KEYS = frozenset({
+    "name",
+    "value",
+    "domain",
+    "path",
+    "secure",
+    "httpOnly",
+    "http_only",
+    "sameSite",
+    "expirationDate",
+    "expires",
+    "hostOnly",
+    "session",
+    "storeId",
+    "id",
+    "partitionKey",
+    "firstPartyDomain",
+    "priority",
+    "sameParty",
+    "sourcePort",
+    "sourceScheme",
+})
+
+
+def _is_single_cookie_record_dict(value: dict[str, Any]) -> bool:
+    if "name" not in value or "value" not in value:
+        return False
+    extra_keys = set(value) - {"name", "value"}
+    if not extra_keys:
+        return True
+    return bool(extra_keys <= (_SINGLE_COOKIE_RECORD_KEYS - {"name", "value"}))
+
+
 def _records_from_json(
     value: Any,
     allowed_domain: str,
@@ -89,7 +178,7 @@ def _records_from_json(
     opts = {"error_type": error_type, "domain_error_message": domain_error_message}
     if isinstance(value, list):
         return [_clean_record(item, allowed_domain, **opts) for item in value]
-    if isinstance(value, dict) and "name" in value and "value" in value:
+    if isinstance(value, dict) and _is_single_cookie_record_dict(value):
         return [_clean_record(value, allowed_domain, **opts)]
     if isinstance(value, dict):
         return [
@@ -144,27 +233,22 @@ def load_platform_cookie_file(
         text = cookie_path.read_bytes().decode("utf-8")
     except error_type:
         raise
-    except (OSError, UnicodeError) as exc:
-        raise error_type("无法安全读取 Cookie 文件") from exc
+    except (OSError, UnicodeError, TypeError):
+        raise error_type("无法安全读取 Cookie 文件") from None
     if not text.strip():
         raise error_type("Cookie 文件为空")
     opts = {"error_type": error_type, "domain_error_message": domain_error_message}
     try:
-        parsed = json.loads(text)
+        parsed = _strict_cookie_json_loads(text)
+    except _DuplicateCookieJSONKeyError:
+        raise error_type("Cookie 文件包含重复名称") from None
     except json.JSONDecodeError:
         records = _records_from_header(text, allowed_domain, **opts)
+    except ValueError:
+        raise error_type("Cookie 文件包含无效值") from None
     else:
         records = _records_from_json(parsed, allowed_domain, **opts)
-    if not records or len(records) > _MAX_COOKIE_COUNT:
-        raise error_type("Cookie 记录数量无效")
-    names: set[str] = set()
-    clean: list[dict[str, Any]] = []
-    for record in records:
-        if record["name"] in names:
-            raise error_type("Cookie 文件包含重复名称")
-        names.add(record["name"])
-        clean.append(record)
-    return tuple(clean)
+    return tuple(_deduplicate_records(records, error_type=error_type))
 
 
 def save_platform_cookie_file(
@@ -176,26 +260,22 @@ def save_platform_cookie_file(
     domain_error_message: str = _DEFAULT_DOMAIN_ERROR,
 ) -> None:
     """Persist a sanitized Cookie record tuple to ``path`` with mode 0600."""
+    if not isinstance(records, (tuple, list)):
+        raise error_type("Cookie 文件包含无效记录")
     if not records:
         raise error_type("Cookie 记录为空")
     if len(records) > _MAX_COOKIE_COUNT:
         raise error_type("Cookie 记录数量无效")
-    payload = [
+    cleaned = [
         _clean_record(
-            {
-                "name": record["name"],
-                "value": record["value"],
-                "domain": record.get("domain", f".{allowed_domain}"),
-                "path": record.get("path", "/"),
-                "secure": record.get("secure", True),
-                "httpOnly": record.get("httpOnly", False),
-            },
+            record,
             allowed_domain,
             error_type=error_type,
             domain_error_message=domain_error_message,
         )
         for record in records
     ]
+    payload = _deduplicate_records(cleaned, error_type=error_type)
     atomic_write_private_text(
         path,
         json.dumps(payload, ensure_ascii=False, indent=2),

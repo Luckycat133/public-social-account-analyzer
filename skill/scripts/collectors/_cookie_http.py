@@ -1,11 +1,18 @@
 """Constrain the first hop and reject redirects for platform Cookie requests."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable, Mapping
 import urllib.error
 import urllib.parse
 import urllib.request
 
+from ._constants import (
+    STOP_ACCESS_RESTRICTED,
+    STOP_ACCOUNT_UNAVAILABLE,
+    STOP_LOGIN,
+    STOP_RATE_LIMITED,
+)
+from .platform_cookies import cookie_header
 from .url_policy import sanitize_routing_url
 
 
@@ -35,3 +42,47 @@ def open_platform_request(
     ):
         raise urllib.error.URLError("Cookie request target rejected")
     return urllib.request.build_opener(_RejectRedirects()).open(request, timeout=timeout)
+
+
+def fetch_platform_text(
+    url: str,
+    *,
+    platform: str,
+    headers: Mapping[str, str],
+    cookie_records: tuple[dict[str, Any], ...] = (),
+    timeout: float = 15,
+    error_type: Callable[[str, str], Exception],
+    platform_label: str,
+    not_found_message: str | None = None,
+    on_response: Callable[[Any], None] | None = None,
+) -> str:
+    """Fetch UTF-8 text with bounded Cookie redirect isolation and safe error mapping."""
+    request_headers = dict(headers)
+    encoded_cookie = cookie_header(cookie_records)
+    if encoded_cookie is not None:
+        request_headers["Cookie"] = encoded_cookie
+    request = urllib.request.Request(url, headers=request_headers)
+    try:
+        with open_platform_request(request, platform=platform, timeout=timeout) as response:
+            if on_response is not None:
+                on_response(response)
+            return response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as error:
+        if error.code in (401, 403):
+            raise error_type(
+                STOP_LOGIN, f"{platform_label}要求登录或验证 (HTTP {error.code})"
+            ) from None
+        if error.code == 404 and not_found_message is not None:
+            raise error_type(STOP_ACCOUNT_UNAVAILABLE, not_found_message) from None
+        if error.code == 429:
+            raise error_type(
+                STOP_RATE_LIMITED, f"{platform_label}请求频率受限 (HTTP 429)"
+            ) from None
+        raise error_type(
+            STOP_ACCESS_RESTRICTED,
+            f"{platform_label}访问受限 (HTTP {error.code})",
+        ) from None
+    except urllib.error.URLError:
+        raise error_type(
+            STOP_ACCESS_RESTRICTED, f"{platform_label}网络不可达"
+        ) from None

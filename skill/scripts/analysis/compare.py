@@ -20,7 +20,10 @@ from immutable_workspace import (
     preflight_workspace_target, reject_workspace_overlap,
 )
 from run_pipeline import COLLECTION_ARTIFACTS
-from task_contract import ANALYZABLE_TASK_STATUSES, DuplicateJSONKeyError, strict_json_loads
+from task_contract import (
+    ANALYZABLE_TASK_STATUSES, DuplicateJSONKeyError,
+    NonFiniteJSONConstantError, strict_json_loads,
+)
 
 ARTIFACT = "comparison.json"
 METRICS = ("likes", "comments", "shares")
@@ -39,10 +42,10 @@ def _object(payload: bytes) -> dict:
         value = strict_json_loads(payload.decode("utf-8"))
     except DuplicateJSONKeyError as exc:
         raise ComparisonError("duplicate JSON key") from exc
-    except (UnicodeError, json.JSONDecodeError) as exc:
-        raise ComparisonError("invalid JSON object") from exc
-    except ValueError as exc:
+    except NonFiniteJSONConstantError as exc:
         raise ComparisonError("non-finite JSON constant") from exc
+    except (UnicodeError, json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
+        raise ComparisonError("invalid JSON object") from exc
     if not isinstance(value, dict):
         raise ComparisonError("invalid JSON object")
     return value

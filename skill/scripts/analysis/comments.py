@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from analysis.evidence import _canonical_post_evidence_url
 from analysis.numeric import rnd
+from task_contract import DuplicateJSONKeyError, strict_json_loads
 
 
 COMMENT_FIELDS = (
@@ -141,33 +142,17 @@ def _eligible_comment_parents(
     return candidates
 
 
-class _DuplicateCommentJSONKey(ValueError):
-    pass
+_DuplicateCommentJSONKey = DuplicateJSONKeyError
 
 
 def _strict_comment_json(line: str, source_line: int) -> Dict[str, Any]:
-    def reject_constant(value: str):
-        raise ValueError(f"non-standard numeric constant {value}")
-
-    def reject_duplicate_keys(pairs):
-        value: Dict[str, Any] = {}
-        for key, item in pairs:
-            if key in value:
-                raise _DuplicateCommentJSONKey(key)
-            value[key] = item
-        return value
-
     try:
-        value = json.loads(
-            line,
-            parse_constant=reject_constant,
-            object_pairs_hook=reject_duplicate_keys,
-        )
-    except _DuplicateCommentJSONKey as exc:
+        value = strict_json_loads(line)
+    except DuplicateJSONKeyError as exc:
         raise ValueError(
             f"comments JSONL line {source_line} has duplicate JSON keys"
         ) from exc
-    except (json.JSONDecodeError, ValueError) as exc:
+    except (json.JSONDecodeError, ValueError, TypeError, RecursionError) as exc:
         raise ValueError(
             f"comments JSONL line {source_line} is not strict UTF-8 JSON"
         ) from exc
