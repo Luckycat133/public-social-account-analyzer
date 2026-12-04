@@ -17,7 +17,7 @@ import urllib.parse
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from ._constants import (
     DOUYIN_BROWSER_VISIBLE_RESTRICTION_MARKERS,
@@ -28,6 +28,7 @@ from ._constants import (
     validate_public_all_budgets,
     validate_public_limit,
 )
+from ._utils import dig, merge_missing_dict
 from .browser_backend import (
     BrowserError,
     BrowserSession,
@@ -58,6 +59,7 @@ _KNOWN_STATISTICS = {
     "share_count",
 }
 _KNOWN_VIDEO_FIELDS = {"duration", "play_addr", "cover", "origin_cover"}
+_PROFILE_CONFLICT_FIELDS = ("followers", "post_count", "total_likes")
 MAX_SECONDS = 90.0
 MAX_SCROLLS = 20
 MAX_IDLE_ROUNDS = 3
@@ -357,9 +359,7 @@ def _account_post_item_id(item: dict[str, Any]) -> Optional[str]:
     if not identifiers or len(set(identifiers)) != 1:
         return None
     item_id = identifiers[0]
-    reference = _post_reference_from_public_url(
-        str(item.get("share_url") or "")
-    )
+    reference = _post_reference_from_public_url(str(item.get("share_url") or ""))
     if reference is not None and reference[1] != item_id:
         return None
     return item_id
@@ -379,9 +379,7 @@ def _is_trustworthy_aweme(item: dict[str, Any]) -> bool:
         else:
             return True
     statistics = item.get("statistics")
-    if isinstance(statistics, dict) and any(
-        key in statistics for key in _KNOWN_STATISTICS
-    ):
+    if isinstance(statistics, dict) and any(key in statistics for key in _KNOWN_STATISTICS):
         return True
     video = item.get("video")
     if isinstance(video, dict) and any(key in video for key in _KNOWN_VIDEO_FIELDS):
@@ -396,12 +394,23 @@ def _is_missing(value: Any) -> bool:
 
 def _merge_missing(existing: dict[str, Any], incoming: dict[str, Any]) -> None:
     """Recursively fill only absent values, preserving earlier reliable data."""
-    for key, value in incoming.items():
-        if key not in existing or _is_missing(existing[key]):
-            existing[key] = copy.deepcopy(value)
+    merge_missing_dict(existing, incoming, treat_empty_dict_missing=False)
+
+
+def _dedup_merge_aweme_items(
+    items: Iterable[dict[str, Any]],
+    id_fn: Callable[[dict[str, Any]], Optional[str]] = _item_id,
+) -> list[dict[str, Any]]:
+    unique: dict[str, dict[str, Any]] = {}
+    for item in items:
+        item_id = id_fn(item)
+        if item_id is None:
             continue
-        if isinstance(existing[key], dict) and isinstance(value, dict):
-            _merge_missing(existing[key], value)
+        if item_id not in unique:
+            unique[item_id] = copy.deepcopy(item)
+        else:
+            _merge_missing(unique[item_id], item)
+    return list(unique.values())
 
 
 def _verification_strength(value: Any) -> int:
@@ -415,13 +424,45 @@ def _verification_strength(value: Any) -> int:
 
 
 def _account_id_strength(profile: dict[str, Any]) -> int:
-    account_id = profile.get("account_id")
-    if _is_missing(account_id):
+    if _is_missing(profile.get("account_id")):
         return 0
     visibility = profile.get("field_visibility")
     if isinstance(visibility, dict) and visibility.get("account_id") == "visible":
         return 2
     return 1
+
+
+def _normalize_profile_conflicts(
+    raw_conflicts: Any,
+    selected_values: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Bound and deduplicate conflicting counter observations to at most 16 ints."""
+    if not isinstance(raw_conflicts, dict):
+        return {}
+    clean: dict[str, dict[str, Any]] = {}
+    for field_name in _PROFILE_CONFLICT_FIELDS:
+        entry = raw_conflicts.get(field_name)
+        values = entry.get("observed_values") if isinstance(entry, dict) else None
+        selected = selected_values.get(field_name)
+        if not isinstance(values, list) or type(selected) is not int or selected < 0:
+            continue
+        unique: list[int] = []
+        for observed in values:
+            if (
+                type(observed) is int
+                and observed >= 0
+                and observed not in unique
+                and len(unique) < 16
+            ):
+                unique.append(observed)
+        if selected not in unique:
+            unique.insert(0, selected)
+        if len(unique) >= 2:
+            clean[field_name] = {
+                "selected": selected,
+                "observed_values": unique[:16],
+            }
+    return clean
 
 
 def _merge_profile_evidence(
@@ -437,37 +478,26 @@ def _merge_profile_evidence(
         "followers": (existing.get("followers"), incoming.get("followers")),
         "post_count": (existing.get("post_count"), incoming.get("post_count")),
         "total_likes": (
-            (existing.get("platform_metrics") or {}).get("total_likes")
-            if isinstance(existing.get("platform_metrics"), dict)
-            else None,
-            (incoming.get("platform_metrics") or {}).get("total_likes")
-            if isinstance(incoming.get("platform_metrics"), dict)
-            else None,
+            dig(existing, "platform_metrics", "total_likes"),
+            dig(incoming, "platform_metrics", "total_likes"),
         ),
     }
     _merge_missing(existing, incoming)
     if incoming_account_strength > existing_account_strength:
         existing["account_id"] = copy.deepcopy(incoming_account_id)
-    if _verification_strength(incoming_verified) > _verification_strength(
-        existing_verified
-    ):
+    if _verification_strength(incoming_verified) > _verification_strength(existing_verified):
         existing["verified"] = copy.deepcopy(incoming_verified)
+
     metrics = existing.get("platform_metrics")
     if not isinstance(metrics, dict):
         metrics = {}
         existing["platform_metrics"] = metrics
     conflicts = metrics.get("profile_conflicts")
     conflicts = copy.deepcopy(conflicts) if isinstance(conflicts, dict) else {}
-    incoming_metrics = incoming.get("platform_metrics")
-    incoming_conflicts = (
-        incoming_metrics.get("profile_conflicts")
-        if isinstance(incoming_metrics, dict)
-        else None
-    )
+    incoming_conflicts = dig(incoming, "platform_metrics", "profile_conflicts")
     if isinstance(incoming_conflicts, dict):
-        for field_name, entry in incoming_conflicts.items():
-            if field_name not in {"followers", "post_count", "total_likes"}:
-                continue
+        for field_name in _PROFILE_CONFLICT_FIELDS:
+            entry = incoming_conflicts.get(field_name)
             values = entry.get("observed_values") if isinstance(entry, dict) else None
             if not isinstance(values, list):
                 continue
@@ -482,48 +512,28 @@ def _merge_profile_evidence(
                     current["observed_values"].append(value)
     for field_name, (selected, observed) in counter_pairs.items():
         if (
-            type(selected) is not int
-            or type(observed) is not int
-            or selected < 0
-            or observed < 0
-            or selected == observed
+            type(selected) is int
+            and type(observed) is int
+            and selected >= 0
+            and observed >= 0
+            and selected != observed
         ):
-            continue
-        current = conflicts.setdefault(field_name, {"observed_values": []})
-        for value in (selected, observed):
-            if value not in current["observed_values"]:
-                current["observed_values"].append(value)
+            current = conflicts.setdefault(field_name, {"observed_values": []})
+            for value in (selected, observed):
+                if value not in current["observed_values"]:
+                    current["observed_values"].append(value)
+
     selected_values = {
         "followers": existing.get("followers"),
         "post_count": existing.get("post_count"),
         "total_likes": metrics.get("total_likes"),
     }
-    clean_conflicts = {}
+    clean_conflicts = _normalize_profile_conflicts(conflicts, selected_values)
     visibility = existing.get("field_visibility")
     if not isinstance(visibility, dict):
         visibility = {}
         existing["field_visibility"] = visibility
-    for field_name, entry in conflicts.items():
-        values = entry.get("observed_values") if isinstance(entry, dict) else None
-        selected = selected_values.get(field_name)
-        if (
-            not isinstance(values, list)
-            or type(selected) is not int
-            or selected < 0
-        ):
-            continue
-        unique = []
-        for value in values:
-            if type(value) is int and value >= 0 and value not in unique:
-                unique.append(value)
-        if selected not in unique:
-            unique.insert(0, selected)
-        if len(unique) < 2:
-            continue
-        clean_conflicts[field_name] = {
-            "selected": selected,
-            "observed_values": unique[:16],
-        }
+    for field_name in clean_conflicts:
         visibility[field_name] = "partial"
     if clean_conflicts:
         metrics["profile_conflicts"] = clean_conflicts
@@ -615,9 +625,7 @@ def _verification_evidence(
             return True, "dom_verified_badge", True
         label = _certification_text(badge)
         if label is not None:
-            verified = (
-                True if label in _GENERIC_CERTIFICATION_LABELS else label
-            )
+            verified = True if label in _GENERIC_CERTIFICATION_LABELS else label
             return verified, "dom_verified_badge", badge
 
     verified = value.get("verified")
@@ -639,9 +647,7 @@ def _verification_evidence(
 def _public_verified(
     value: dict[str, Any], *, allow_dom_badge: bool = False
 ) -> bool | str | None:
-    return _verification_evidence(
-        value, allow_dom_badge=allow_dom_badge
-    )[0]
+    return _verification_evidence(value, allow_dom_badge=allow_dom_badge)[0]
 
 
 def sanitize_profile_raw(
@@ -650,12 +656,7 @@ def sanitize_profile_raw(
     *,
     allow_dom_badge: bool = False,
 ) -> Optional[dict[str, Any]]:
-    """Bind one profile candidate to the requested account and allowlist fields.
-
-    This function is deliberately safe to call again at the collector boundary:
-    it accepts either a public user object or an already-sanitized profile, but
-    never copies arbitrary keys, nested objects, response URLs, or transport data.
-    """
+    """Bind one profile candidate to the requested account and allowlist fields."""
     canonical_url = canonical_profile_url("douyin", requested_url)
     if canonical_url is None or not isinstance(value, dict):
         return None
@@ -674,8 +675,6 @@ def sanitize_profile_raw(
         else None
     )
 
-    # Any public association evidence must agree; a contradiction is never
-    # papered over by a second matching field.
     if supplied_sec_uid is not None and supplied_sec_uid != requested_sec_uid:
         return None
     if supplied_url is not None and supplied_canonical != canonical_url:
@@ -706,7 +705,7 @@ def sanitize_profile_raw(
         _verification_evidence(value, allow_dom_badge=allow_dom_badge)
     )
 
-    public_metrics = {
+    public_metrics: dict[str, Any] = {
         key: metric_value
         for key, metric_value in (
             ("total_likes", total_likes),
@@ -716,40 +715,24 @@ def sanitize_profile_raw(
         )
         if metric_value is not None
     }
-    raw_conflicts = metrics.get("profile_conflicts")
-    clean_conflicts: dict[str, dict[str, Any]] = {}
-    selected_counters = {
-        "followers": followers,
-        "post_count": post_count,
-        "total_likes": total_likes,
-    }
-    if isinstance(raw_conflicts, dict):
-        for field_name in ("followers", "post_count", "total_likes"):
-            entry = raw_conflicts.get(field_name)
-            values = entry.get("observed_values") if isinstance(entry, dict) else None
-            selected = selected_counters[field_name]
-            if not isinstance(values, list) or type(selected) is not int:
-                continue
-            unique = []
-            for observed in values:
-                if (
-                    type(observed) is int
-                    and observed >= 0
-                    and observed not in unique
-                    and len(unique) < 16
-                ):
-                    unique.append(observed)
-            if selected not in unique:
-                unique.insert(0, selected)
-            if len(unique) >= 2:
-                clean_conflicts[field_name] = {
-                    "selected": selected,
-                    "observed_values": unique,
-                }
+    clean_conflicts = _normalize_profile_conflicts(
+        metrics.get("profile_conflicts"),
+        {
+            "followers": followers,
+            "post_count": post_count,
+            "total_likes": total_likes,
+        },
+    )
     if clean_conflicts:
         public_metrics["profile_conflicts"] = clean_conflicts
     if verification_source is not None:
         public_metrics[verification_source] = verification_source_value
+
+    def counter_visibility(name: str, count_val: Optional[int]) -> str:
+        if name in clean_conflicts:
+            return "partial"
+        return "visible" if count_val is not None else "hidden"
+
     return {
         "platform": "douyin",
         "account_id": account_id,
@@ -775,18 +758,9 @@ def sanitize_profile_raw(
             "account_name": "visible" if account_name is not None else "hidden",
             "bio": "visible" if bio is not None else "hidden",
             "verified": "visible" if verified is not None else "hidden",
-            "followers": (
-                "partial" if "followers" in clean_conflicts
-                else "visible" if followers is not None else "hidden"
-            ),
-            "post_count": (
-                "partial" if "post_count" in clean_conflicts
-                else "visible" if post_count is not None else "hidden"
-            ),
-            "total_likes": (
-                "partial" if "total_likes" in clean_conflicts
-                else "visible" if total_likes is not None else "hidden"
-            ),
+            "followers": counter_visibility("followers", followers),
+            "post_count": counter_visibility("post_count", post_count),
+            "total_likes": counter_visibility("total_likes", total_likes),
         },
     }
 
@@ -842,28 +816,14 @@ def extract_aweme_items(data: Any) -> list[dict[str, Any]]:
                 walk(child, depth + 1)
 
     walk(data)
-    unique: dict[str, dict[str, Any]] = {}
-    for item in found:
-        item_id = _item_id(item)
-        if item_id is None:
-            continue
-        if item_id not in unique:
-            unique[item_id] = copy.deepcopy(item)
-        else:
-            _merge_missing(unique[item_id], item)
-    return list(unique.values())
+    return _dedup_merge_aweme_items(found)
 
 
 def _detail_response_candidates(data: Any) -> list[dict[str, Any]]:
     """Read only frozen detail-object paths, never lists or recommendation trees."""
     candidates: list[dict[str, Any]] = []
     for path in _DETAIL_RESPONSE_PATHS:
-        value = data
-        for key in path:
-            if not isinstance(value, dict):
-                value = None
-                break
-            value = value.get(key)
+        value = dig(data, *path)
         if isinstance(value, dict) and value not in candidates:
             candidates.append(value)
     return candidates
@@ -882,9 +842,8 @@ def _bound_detail_item(
     if not identifiers or any(identifier != expected_id for identifier in identifiers):
         return None
     share_url = candidate.get("share_url")
-    if share_url is not None:
-        if canonical_item_url("douyin", share_url, expected_id) != canonical_url:
-            return None
+    if share_url is not None and canonical_item_url("douyin", share_url, expected_id) != canonical_url:
+        return None
     if not _is_trustworthy_aweme(candidate):
         return None
     item = copy.deepcopy(candidate)
@@ -951,9 +910,7 @@ def _response_account_binding(
     event: dict[str, Any], expected_sec_uid: str
 ) -> str:
     """Classify one ephemeral response query without retaining any query value."""
-    params = event.get("params")
-    response = params.get("response") if isinstance(params, dict) else None
-    response_url = response.get("url") if isinstance(response, dict) else None
+    response_url = dig(event, "params", "response", "url")
     if not isinstance(response_url, str):
         return _BINDING_ABSENT
     try:
@@ -982,18 +939,12 @@ def _response_account_binding(
         return _BINDING_ABSENT
     if len(bindings) != 1:
         return _BINDING_INVALID
-    return (
-        _BINDING_MATCH
-        if bindings[0] == expected_sec_uid
-        else _BINDING_CONFLICT
-    )
+    return _BINDING_MATCH if bindings[0] == expected_sec_uid else _BINDING_CONFLICT
 
 
 def _is_account_post_response(event: dict[str, Any]) -> bool:
     """Accept account pagination only from frozen official response paths."""
-    params = event.get("params")
-    response = params.get("response") if isinstance(params, dict) else None
-    response_url = response.get("url") if isinstance(response, dict) else None
+    response_url = dig(event, "params", "response", "url")
     if not isinstance(response_url, str):
         return False
     try:
@@ -1008,16 +959,11 @@ def _container_account_binding(
 ) -> str:
     """Read account identity only from frozen keys on the list-owning object."""
     supplied = [
-        container[key]
-        for key in _ACCOUNT_BINDING_KEYS
-        if key in container
+        container[key] for key in _ACCOUNT_BINDING_KEYS if key in container
     ]
     if not supplied:
         return _BINDING_ABSENT
-    if any(
-        not isinstance(value, str) or value != expected_sec_uid
-        for value in supplied
-    ):
+    if any(not isinstance(value, str) or value != expected_sec_uid for value in supplied):
         return _BINDING_CONFLICT
     return _BINDING_MATCH
 
@@ -1025,7 +971,6 @@ def _container_account_binding(
 def _item_belongs_to_account(
     item: dict[str, Any], expected_sec_uid: str
 ) -> bool:
-    """Require the frozen author.sec_uid path to match exactly."""
     author = item.get("author")
     return bool(
         isinstance(author, dict)
@@ -1035,20 +980,16 @@ def _item_belongs_to_account(
 
 
 def _is_valid_pagination_cursor(value: Any) -> bool:
-    """Accept only bounded scalar cursor forms used by public list responses."""
     if isinstance(value, bool):
         return False
     if isinstance(value, int):
         return value >= 0
     return bool(
-        isinstance(value, str)
-        and value.strip()
-        and len(value) <= 2_048
+        isinstance(value, str) and value.strip() and len(value) <= 2_048
     )
 
 
 def _normalized_has_more(value: Any) -> tuple[Optional[bool], bool]:
-    """Normalize the public endpoint's boolean or exact integer 0/1 form."""
     if isinstance(value, bool):
         return value, True
     if type(value) is int and value in (0, 1):
@@ -1070,12 +1011,7 @@ def _audit_account_post_candidate(
         for status_key in ("status_code", "error_code"):
             if status_key not in data:
                 continue
-            status_value = data[status_key]
-            if (
-                isinstance(status_value, bool)
-                or not isinstance(status_value, int)
-                or status_value != 0
-            ):
+            if type(data[status_key]) is not int or data[status_key] != 0:
                 return _AccountPostCandidateAudit(invalid=True)
 
     merged: dict[str, dict[str, Any]] = {}
@@ -1089,21 +1025,13 @@ def _audit_account_post_candidate(
             _merge_missing(merged[item_id], raw_item)
 
     for owner_path in _ACCOUNT_POST_LIST_OWNER_PATHS:
-        owner = data
-        for key in owner_path:
-            if not isinstance(owner, dict):
-                owner = None
-                break
-            owner = owner.get(key)
+        owner = dig(data, *owner_path) if owner_path else data
         if not isinstance(owner, dict):
             continue
-
         list_keys = [key for key in _ITEM_LIST_KEYS if key in owner]
         if not list_keys:
             continue
-        container_binding = _container_account_binding(
-            owner, expected_sec_uid
-        )
+        container_binding = _container_account_binding(owner, expected_sec_uid)
         if container_binding == _BINDING_CONFLICT:
             invalid = True
             continue
@@ -1126,11 +1054,7 @@ def _audit_account_post_candidate(
                 invalid = True
                 continue
             cursor_values.append(cursor_value)
-        cursor_fingerprints = {
-            _cursor_fingerprint(cursor_value)
-            for cursor_value in cursor_values
-        }
-        if len(cursor_fingerprints) > 1:
+        if len({_cursor_fingerprint(cv) for cv in cursor_values}) > 1:
             metadata_valid = False
             invalid = True
         cursor = cursor_values[0] if cursor_values else None
@@ -1141,7 +1065,7 @@ def _audit_account_post_candidate(
                 invalid = True
                 continue
             list_valid = metadata_valid
-            unique: dict[str, dict[str, Any]] = {}
+            valid_raw_items: list[dict[str, Any]] = []
             if not raw_items and _BINDING_MATCH not in {
                 container_binding,
                 response_binding,
@@ -1158,22 +1082,19 @@ def _audit_account_post_candidate(
                     not isinstance(raw_item, dict)
                     or item_id is None
                     or not _is_trustworthy_aweme(raw_item)
-                    or not _item_belongs_to_account(
-                        raw_item, expected_sec_uid
-                    )
+                    or not _item_belongs_to_account(raw_item, expected_sec_uid)
                 ):
                     list_valid = False
                     invalid = True
                     continue
                 retain(raw_item, item_id)
-                if item_id not in unique:
-                    unique[item_id] = copy.deepcopy(raw_item)
-                else:
-                    _merge_missing(unique[item_id], raw_item)
+                valid_raw_items.append(raw_item)
             if list_valid:
                 observations.append(
                     PostPageObservation(
-                        items=list(unique.values()),
+                        items=_dedup_merge_aweme_items(
+                            valid_raw_items, _account_post_item_id
+                        ),
                         has_more=has_more,
                         cursor=cursor,
                     )
@@ -1186,26 +1107,16 @@ def _audit_account_post_candidate(
             invalid=invalid or bool(items),
         )
 
-    has_more_states = {
-        observation.has_more for observation in observations
-    }
+    has_more_states = {observation.has_more for observation in observations}
     candidate_cursor_fingerprints = {
         fingerprint
         for observation in observations
-        if (fingerprint := _cursor_fingerprint(observation.cursor))
-        is not None
+        if (fingerprint := _cursor_fingerprint(observation.cursor)) is not None
     }
-    if (
-        len(has_more_states) > 1
-        or len(candidate_cursor_fingerprints) > 1
-    ):
+    if len(has_more_states) > 1 or len(candidate_cursor_fingerprints) > 1:
         return _AccountPostCandidateAudit(items=items, invalid=True)
     cursor = next(
-        (
-            observation.cursor
-            for observation in observations
-            if observation.cursor is not None
-        ),
+        (obs.cursor for obs in observations if obs.cursor is not None),
         None,
     )
     return _AccountPostCandidateAudit(
@@ -1226,11 +1137,7 @@ def extract_post_page_observations(
 ) -> list[PostPageObservation]:
     """Extract list-scoped pagination facts, optionally bound to one account."""
     if expected_sec_uid is not None:
-        audit = _audit_account_post_candidate(
-            data,
-            expected_sec_uid,
-            response_binding,
-        )
+        audit = _audit_account_post_candidate(data, expected_sec_uid, response_binding)
         return [audit.observation] if audit.observation is not None else []
 
     observations: list[PostPageObservation] = []
@@ -1242,22 +1149,12 @@ def extract_post_page_observations(
             if key in value and isinstance(value[key], list)
         ]
         for raw_items in owned_lists:
-            trustworthy_items = [
+            unique_items = _dedup_merge_aweme_items(
                 raw_item
                 for raw_item in raw_items
-                if isinstance(raw_item, dict)
-                and _is_trustworthy_aweme(raw_item)
-            ]
-            unique: dict[str, dict[str, Any]] = {}
-            for raw_item in trustworthy_items:
-                item_id = _item_id(raw_item)
-                if item_id is None:
-                    continue
-                if item_id not in unique:
-                    unique[item_id] = copy.deepcopy(raw_item)
-                else:
-                    _merge_missing(unique[item_id], raw_item)
-            if raw_items and not unique:
+                if isinstance(raw_item, dict) and _is_trustworthy_aweme(raw_item)
+            )
+            if raw_items and not unique_items:
                 continue
             has_more = value.get("has_more")
             if "has_more" in value:
@@ -1271,11 +1168,7 @@ def extract_post_page_observations(
                 None,
             )
             observations.append(
-                PostPageObservation(
-                    items=list(unique.values()),
-                    has_more=has_more,
-                    cursor=cursor,
-                )
+                PostPageObservation(items=unique_items, has_more=has_more, cursor=cursor)
             )
 
     def walk(value: Any, depth: int = 0) -> None:
@@ -1425,13 +1318,7 @@ def _allowed_response(event: dict[str, Any]) -> Optional[tuple[str, str]]:
 
 def _response_http_status(event: dict[str, Any]) -> Optional[int]:
     """Return an exact integral CDP HTTP status, rejecting coercible values."""
-    params = event.get("params")
-    if not isinstance(params, dict):
-        return None
-    response = params.get("response")
-    if not isinstance(response, dict):
-        return None
-    status = response.get("status")
+    status = dig(event, "params", "response", "status")
     if isinstance(status, bool) or not isinstance(status, (int, float)):
         return None
     numeric_status = float(status)
@@ -1457,11 +1344,7 @@ def _dom_snapshot(
     timeout: float,
 ) -> tuple[list[dict[str, Any]], Optional[dict[str, Any]]]:
     """Read cards only with an exact same-snapshot account identity."""
-    snapshot = _call_with_timeout(
-        session.evaluate,
-        _DOM_CARDS_EXPRESSION,
-        timeout=timeout,
-    )
+    snapshot = _call_with_timeout(session.evaluate, _DOM_CARDS_EXPRESSION, timeout=timeout)
     if not isinstance(snapshot, dict):
         return [], None
     canonical_url = canonical_profile_url("douyin", requested_url)
@@ -1475,9 +1358,7 @@ def _dom_snapshot(
         or raw_profile["sec_uid"] != expected_sec_uid
     ):
         return [], None
-    profile = sanitize_profile_raw(
-        raw_profile, requested_url, allow_dom_badge=True
-    )
+    profile = sanitize_profile_raw(raw_profile, requested_url, allow_dom_badge=True)
     if profile is None:
         return [], None
     cards = snapshot.get("cards")
@@ -1495,24 +1376,17 @@ def _dom_profile_snapshot(
     timeout: float,
 ) -> Optional[dict[str, Any]]:
     """Read only the visible account header after a task-level restriction."""
-    snapshot = _call_with_timeout(
-        session.evaluate,
-        _DOM_PROFILE_EXPRESSION,
-        timeout=timeout,
-    )
+    snapshot = _call_with_timeout(session.evaluate, _DOM_PROFILE_EXPRESSION, timeout=timeout)
     if isinstance(snapshot, dict) and "profile" in snapshot:
         snapshot = snapshot.get("profile")
-    return sanitize_profile_raw(
-        snapshot, requested_url, allow_dom_badge=True
-    )
+    return sanitize_profile_raw(snapshot, requested_url, allow_dom_badge=True)
 
 
 def _date_bound(raw: Any) -> Optional[float]:
     if not raw:
         return None
     try:
-        value = str(raw).replace("Z", "+00:00")
-        parsed = datetime.fromisoformat(value)
+        parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
     except (TypeError, ValueError):
         return None
     if parsed.tzinfo is None:
@@ -1538,9 +1412,7 @@ def _item_timestamp(item: dict[str, Any]) -> Optional[float]:
         return None
     if not math.isfinite(created) or created < 0:
         return None
-    if created > 100_000_000_000:
-        created /= 1000.0
-    return created
+    return created / 1000.0 if created > 100_000_000_000 else created
 
 
 def _date_relation(
@@ -1574,9 +1446,7 @@ def _collection_session(session_factory, cleanup_state: dict[str, Any]):
             raise
         cleanup_state["diagnostic_code"] = "BROWSER_CLEANUP_FAILED"
         cleanup_state["cleanup_codes"] = list(
-            _sanitize_cleanup_diagnostics(
-                getattr(exc, "cleanup_diagnostics", ())
-            )
+            _sanitize_cleanup_diagnostics(getattr(exc, "cleanup_diagnostics", ()))
         )
 
 
@@ -1599,28 +1469,19 @@ def collect_account_page(
         raise ValueError("invalid Douyin profile URL")
     expected_sec_uid = canonical_url.rstrip("/").rsplit("/", 1)[-1]
     if all_posts:
-        seconds_budget = (
-            PUBLIC_ALL_DEFAULT_MAX_SECONDS
-            if max_seconds is None
-            else max_seconds
-        )
-        scroll_budget = (
-            PUBLIC_ALL_DEFAULT_MAX_SCROLLS
-            if max_scrolls is None
-            else max_scrolls
-        )
         requested, seconds_budget, scroll_budget = validate_public_all_budgets(
-            limit, seconds_budget, scroll_budget
+            limit,
+            PUBLIC_ALL_DEFAULT_MAX_SECONDS if max_seconds is None else max_seconds,
+            PUBLIC_ALL_DEFAULT_MAX_SCROLLS if max_scrolls is None else max_scrolls,
         )
     else:
         requested = validate_public_limit(limit)
-        seconds_budget = MAX_SECONDS if max_seconds is None else max_seconds
-        scroll_budget = MAX_SCROLLS if max_scrolls is None else max_scrolls
         _, seconds_budget, scroll_budget = validate_public_all_budgets(
-            requested, seconds_budget, scroll_budget
+            requested,
+            MAX_SECONDS if max_seconds is None else max_seconds,
+            MAX_SCROLLS if max_scrolls is None else max_scrolls,
         )
-    started = monotonic()
-    deadline = started + seconds_budget
+    deadline = monotonic() + seconds_budget
     bounds = _date_bounds(date_range)
     items: dict[str, dict[str, Any]] = {}
     pending: dict[str, dict[str, Any]] = {}
@@ -1650,10 +1511,7 @@ def collect_account_page(
     def target_count() -> int:
         if all_posts or bounds is None:
             return len(items)
-        return sum(
-            _date_relation(item, bounds) == "in_range"
-            for item in items.values()
-        )
+        return sum(_date_relation(item, bounds) == "in_range" for item in items.values())
 
     def store_network_item(raw_item: dict[str, Any]) -> None:
         nonlocal in_range_since_boundary, past_lower_bound_since_boundary
@@ -1668,10 +1526,7 @@ def collect_account_page(
             relation = _date_relation(items[item_id], bounds)
             if relation == "in_range" and before_relation != "in_range":
                 in_range_since_boundary = True
-            elif (
-                relation == "past_lower_bound"
-                and before_relation != "past_lower_bound"
-            ):
+            elif relation == "past_lower_bound" and before_relation != "past_lower_bound":
                 past_lower_bound_since_boundary = True
             return
         items[item_id] = incoming
@@ -1688,17 +1543,12 @@ def collect_account_page(
         account_binding: str,
         blocks_exhaustive: bool,
     ) -> tuple[bool, Optional[PostPageObservation]]:
-        """Apply one decoded response through the shared strict evidence path."""
         nonlocal observed_page_count, terminal_page_observed
         nonlocal repeated_cursor_count, stop_condition, profile_raw
         nonlocal failed_account_post_count
         before = len(items)
         audit = (
-            _audit_account_post_candidate(
-                decoded,
-                expected_sec_uid,
-                account_binding,
-            )
+            _audit_account_post_candidate(decoded, expected_sec_uid, account_binding)
             if is_account_post_response
             else None
         )
@@ -1713,13 +1563,7 @@ def collect_account_page(
             if audit is not None and audit.observation is not None
             else []
         )
-        if (
-            audit is None
-            or (
-                account_binding != _BINDING_CONFLICT
-                and not audit.invalid
-            )
-        ):
+        if audit is None or (account_binding != _BINDING_CONFLICT and not audit.invalid):
             discovered_profile = extract_profile_raw(decoded, url)
             if discovered_profile is not None:
                 if profile_raw is None:
@@ -1727,7 +1571,6 @@ def collect_account_page(
                 else:
                     _merge_profile_evidence(profile_raw, discovered_profile)
         if blocks_exhaustive and not observations:
-            # A valid JSON body is not proof that an account page was consumed.
             failed_account_post_count += 1
         observation_result: Optional[PostPageObservation] = None
         for observation in observations:
@@ -1750,7 +1593,6 @@ def collect_account_page(
         return len(items) > before, observation_result
 
     def read_pending(request_id: str, session: BrowserSession) -> bool:
-        """Try once; temporary body errors leave the candidate retryable."""
         nonlocal failed_account_post_count
         candidate = pending.get(request_id)
         if candidate is None:
@@ -1759,11 +1601,7 @@ def collect_account_page(
         if budget <= 0:
             return False
         try:
-            body = _call_with_timeout(
-                session.get_response_body,
-                request_id,
-                timeout=budget,
-            )
+            body = _call_with_timeout(session.get_response_body, request_id, timeout=budget)
         except (BrowserError, KeyError, RuntimeError, TypeError, UnicodeError):
             candidate["attempts"] += 1
             return False
@@ -1787,16 +1625,12 @@ def collect_account_page(
         return added
 
     def flush_pending(session: BrowserSession, *, drain: bool = False) -> None:
-        # Header-only fakes do not emit loadingFinished.  A quiet boundary is a
-        # bounded compatibility retry; production candidates remain pending
-        # after temporary body errors and can succeed on a later finish/idle.
         for request_id in list(pending):
             read_pending(request_id, session)
             if (not drain and target_count() >= requested) or remaining() <= 0:
                 break
 
     def process_event(event: Optional[dict[str, Any]], session: BrowserSession) -> None:
-        """Register or finish one CDP response lifecycle event."""
         nonlocal candidate_response_count, failed_account_post_count
         method = event.get("method") if isinstance(event, dict) else None
         params = event.get("params") if isinstance(event, dict) else None
@@ -1808,27 +1642,17 @@ def collect_account_page(
             if safe_url not in safe_paths:
                 safe_paths.append(safe_url)
             is_account_post_response = _is_account_post_response(event or {})
-            account_binding = _response_account_binding(
-                event or {}, expected_sec_uid
-            )
+            account_binding = _response_account_binding(event or {}, expected_sec_uid)
             blocks_exhaustive = bool(
-                is_account_post_response
-                and account_binding != _BINDING_CONFLICT
+                is_account_post_response and account_binding != _BINDING_CONFLICT
             )
-            if (
-                blocks_exhaustive
-                and _response_http_status(event or {}) != 200
-            ):
+            if blocks_exhaustive and _response_http_status(event or {}) != 200:
                 failed_account_post_count += 1
                 return
             pending[request_id] = {
                 "safe_url": safe_url,
                 "is_account_post_response": is_account_post_response,
                 "account_binding": account_binding,
-                # An unreadable response from an eligible account-list path
-                # could contain a missing page. Only an explicitly foreign
-                # binding is known not to belong to the target; duplicate or
-                # malformed bindings remain ambiguous.
                 "blocks_exhaustive": blocks_exhaustive,
                 "ready": False,
                 "attempts": 0,
@@ -1845,14 +1669,10 @@ def collect_account_page(
             request_id = params.get("requestId")
             if isinstance(request_id, str):
                 failed_candidate = pending.pop(request_id, None)
-                if (
-                    failed_candidate is not None
-                    and failed_candidate["blocks_exhaustive"]
-                ):
+                if failed_candidate is not None and failed_candidate["blocks_exhaustive"]:
                     failed_account_post_count += 1
 
     def retry_pending_at_quiet_boundary(session: BrowserSession) -> bool:
-        """Retry each unresolved body once, requiring a fresh poll afterward."""
         attempted = False
         for request_id in list(pending):
             candidate = pending.get(request_id)
@@ -1866,7 +1686,6 @@ def collect_account_page(
         return attempted
 
     def drain_terminal_until_quiet(session: BrowserSession) -> None:
-        """Finish terminal collection only after a command-free quiet poll."""
         nonlocal deadline_expired, restriction, stop_condition
         needs_page_check = True
         while True:
@@ -1889,10 +1708,7 @@ def collect_account_page(
                     deadline_expired = True
                     stop_condition = "timeout"
                     return
-                visible_text = _call_with_timeout(
-                    session.page_text,
-                    timeout=budget,
-                )
+                visible_text = _call_with_timeout(session.page_text, timeout=budget)
                 if remaining() <= 0:
                     deadline_expired = True
                     stop_condition = "timeout"
@@ -1903,7 +1719,6 @@ def collect_account_page(
                     return
                 needs_page_check = False
                 continue
-            # No CDP command is sent after this fresh quiet poll.
             return
 
     with _collection_session(session_factory, cleanup_state) as session:
@@ -1914,19 +1729,12 @@ def collect_account_page(
             deadline_expired = True
             stop_condition = "timeout"
         else:
-            _call_with_timeout(
-                session.navigate,
-                url,
-                timeout=min(30.0, budget),
-            )
+            _call_with_timeout(session.navigate, url, timeout=min(30.0, budget))
 
         while (
             not deadline_expired
             and target_count() < requested
-            and not (
-                all_posts
-                and stop_condition in {"terminal_page", "repeated_cursor"}
-            )
+            and not (all_posts and stop_condition in {"terminal_page", "repeated_cursor"})
         ):
             budget = remaining()
             if budget <= 0:
@@ -1936,7 +1744,6 @@ def collect_account_page(
 
             event = session.poll_event(timeout=min(1.0, budget))
             process_event(event, session)
-
             if event is None:
                 flush_pending(session, drain=all_posts)
 
@@ -1945,10 +1752,7 @@ def collect_account_page(
                 deadline_expired = True
                 stop_condition = "timeout"
                 break
-            visible_text = _call_with_timeout(
-                session.page_text,
-                timeout=budget,
-            )
+            visible_text = _call_with_timeout(session.page_text, timeout=budget)
             if remaining() <= 0:
                 deadline_expired = True
                 stop_condition = "timeout"
@@ -1957,10 +1761,7 @@ def collect_account_page(
             if restriction:
                 stop_condition = restriction
                 break
-            if all_posts and stop_condition in {
-                "terminal_page",
-                "repeated_cursor",
-            }:
+            if all_posts and stop_condition in {"terminal_page", "repeated_cursor"}:
                 break
             if target_count() >= requested:
                 stop_condition = "limit"
@@ -2011,14 +1812,9 @@ def collect_account_page(
             if budget > 0:
                 try:
                     if restriction:
-                        cards = []
-                        visible_profile = _dom_profile_snapshot(
-                            session, url, budget
-                        )
+                        visible_profile = _dom_profile_snapshot(session, url, budget)
                     else:
-                        cards, visible_profile = _dom_snapshot(
-                            session, url, budget
-                        )
+                        cards, visible_profile = _dom_snapshot(session, url, budget)
                 except Exception:
                     if not restriction:
                         raise
@@ -2036,13 +1832,8 @@ def collect_account_page(
             and not deadline_expired
             and not restriction
         ):
-            # DOM evaluation and every response-body/page-text CDP command can
-            # enqueue lifecycle events. Exhaustive evidence is committed only
-            # after a later poll is quiet and no further CDP command follows.
             drain_terminal_until_quiet(session)
 
-        # Pure in-memory merges are intentionally delayed until after the
-        # command-free quiet boundary so they cannot invalidate it.
         if visible_profile is not None:
             if profile_raw is None:
                 profile_raw = visible_profile
@@ -2075,8 +1866,6 @@ def collect_account_page(
         remaining_items = [
             item for item in observed_items if _item_id(item) not in matched_ids
         ]
-        # Prioritize requested evidence without erasing bounded out-of-range
-        # observations that fit in the remaining result budget.
         final = (range_items + remaining_items)[:requested]
     else:
         final = observed_items[:requested]
@@ -2092,12 +1881,10 @@ def collect_account_page(
     )
     item_budget_truncated = len(items) > requested
     unresolved_account_post_count = sum(
-        bool(candidate["blocks_exhaustive"])
-        for candidate in pending.values()
+        bool(candidate["blocks_exhaustive"]) for candidate in pending.values()
     )
     account_post_candidates_complete = bool(
-        failed_account_post_count == 0
-        and unresolved_account_post_count == 0
+        failed_account_post_count == 0 and unresolved_account_post_count == 0
     )
     if restriction:
         stop_condition = restriction
@@ -2161,12 +1948,8 @@ def collect_account_page(
             "page_context_request_count": 0,
             **(
                 {
-                    "restriction_source": (
-                        DOUYIN_BROWSER_VISIBLE_RESTRICTION_SOURCE
-                    ),
-                    "restriction_marker": (
-                        DOUYIN_BROWSER_VISIBLE_RESTRICTION_MARKERS[restriction]
-                    ),
+                    "restriction_source": DOUYIN_BROWSER_VISIBLE_RESTRICTION_SOURCE,
+                    "restriction_marker": DOUYIN_BROWSER_VISIBLE_RESTRICTION_MARKERS[restriction],
                 }
                 if restriction in DOUYIN_BROWSER_VISIBLE_RESTRICTION_MARKERS
                 else {}
@@ -2190,6 +1973,24 @@ def collect_account_page(
     )
 
 
+def _validate_positive_bound(
+    value: Any,
+    upper: float | int,
+    *,
+    allow_float: bool,
+    message: str,
+) -> None:
+    expected_types = (int, float) if allow_float else (int,)
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, expected_types)
+        or not math.isfinite(value)
+        or value <= 0
+        or value > upper
+    ):
+        raise ValueError(message)
+
+
 def collect_post_page(
     url: str,
     *,
@@ -2204,28 +2005,15 @@ def collect_post_page(
     canonical_url = canonical_item_url("douyin", url)
     if canonical_url is None:
         raise ValueError("invalid Douyin item URL")
-    if (
-        isinstance(max_seconds, bool)
-        or not isinstance(max_seconds, (int, float))
-        or not math.isfinite(max_seconds)
-        or max_seconds <= 0
-        or max_seconds > DETAIL_MAX_SECONDS
-    ):
-        raise ValueError("invalid detail max_seconds")
-    if (
-        isinstance(max_candidates, bool)
-        or not isinstance(max_candidates, int)
-        or max_candidates <= 0
-        or max_candidates > DETAIL_MAX_CANDIDATES
-    ):
-        raise ValueError("invalid detail max_candidates")
-    if (
-        isinstance(max_body_chars, bool)
-        or not isinstance(max_body_chars, int)
-        or max_body_chars <= 0
-        or max_body_chars > DETAIL_MAX_BODY_CHARS
-    ):
-        raise ValueError("invalid detail max_body_chars")
+    _validate_positive_bound(
+        max_seconds, DETAIL_MAX_SECONDS, allow_float=True, message="invalid detail max_seconds"
+    )
+    _validate_positive_bound(
+        max_candidates, DETAIL_MAX_CANDIDATES, allow_float=False, message="invalid detail max_candidates"
+    )
+    _validate_positive_bound(
+        max_body_chars, DETAIL_MAX_BODY_CHARS, allow_float=False, message="invalid detail max_body_chars"
+    )
     deadline = monotonic() + float(max_seconds)
     pending: dict[str, str] = {}
     candidate_count = 0
@@ -2242,9 +2030,7 @@ def collect_post_page(
         budget = max(0.0, deadline - monotonic())
         if budget > 0:
             _call_with_timeout(
-                session.navigate,
-                canonical_url,
-                timeout=min(float(max_seconds), budget),
+                session.navigate, canonical_url, timeout=min(float(max_seconds), budget)
             )
         else:
             deadline_expired = True
@@ -2275,9 +2061,7 @@ def collect_post_page(
                     else:
                         try:
                             body = _call_with_timeout(
-                                session.get_response_body,
-                                request_id,
-                                timeout=body_budget,
+                                session.get_response_body, request_id, timeout=body_budget
                             )
                         except (
                             BrowserError,
@@ -2299,9 +2083,7 @@ def collect_post_page(
                         )
                         if not identity_conflict:
                             for candidate in candidates:
-                                discovered = _bound_detail_item(
-                                    candidate, canonical_url
-                                )
+                                discovered = _bound_detail_item(candidate, canonical_url)
                                 if discovered is not None:
                                     break
 
@@ -2309,10 +2091,7 @@ def collect_post_page(
             if budget <= 0:
                 deadline_expired = True
                 break
-            visible_text = _call_with_timeout(
-                session.page_text,
-                timeout=budget,
-            )
+            visible_text = _call_with_timeout(session.page_text, timeout=budget)
             restriction = detect_restriction(visible_text)
             if restriction is not None:
                 break
@@ -2331,16 +2110,12 @@ def collect_post_page(
             budget = max(0.0, deadline - monotonic())
             if budget > 0:
                 snapshot = _call_with_timeout(
-                    session.evaluate,
-                    _DOM_DETAIL_EXPRESSION,
-                    timeout=budget,
+                    session.evaluate, _DOM_DETAIL_EXPRESSION, timeout=budget
                 )
                 if deadline - monotonic() <= 0:
                     deadline_expired = True
                 elif isinstance(snapshot, dict):
-                    identity_conflict = _detail_identity_conflicts(
-                        snapshot, canonical_url
-                    )
+                    identity_conflict = _detail_identity_conflicts(snapshot, canonical_url)
                     if not identity_conflict and _has_visible_detail_evidence(snapshot):
                         item = _bound_detail_item(snapshot, canonical_url)
                         if item is not None:
