@@ -49,6 +49,7 @@ from analysis.report_charts import (
     svg_post_hour_distribution,
     svg_timeline_scatter,
 )
+from analysis.evidence import canonical_post_item_url
 from immutable_workspace import WorkspaceError, reject_sealed_workspace
 from collectors.url_policy import canonical_item_url, canonical_profile_url
 from task_contract import AUTHORIZED_DISCLAIMER, PUBLIC_PAGE_DISCLAIMER
@@ -917,31 +918,19 @@ def _metrics_contract_text(metrics) -> str:
     )
 
 
-def _canonical_jingxuan_report_item(url, post_id, platform) -> str | None:
-    expected = str(post_id or "").strip()
-    if platform != "douyin" or not expected.isdigit() or not _is_safe_public_url(url):
-        return None
-    parsed = urlsplit(url)
-    if parsed.hostname != "jingxuan.douyin.com":
-        return None
-    if parsed.path != f"/m/video/{expected}":
-        return None
-    return f"https://jingxuan.douyin.com/m/video/{expected}"
-
-
 def _canonical_report_item_url(
     record, url, default_platform, default_collection_source
 ) -> str | None:
     platform = record.get("platform") or default_platform
     post_id = record.get("post_id")
-    if not isinstance(platform, str) or not str(post_id or "").strip():
+    collection_source = record.get("collection_source") or default_collection_source
+    if collection_source == "douyin_jingxuan" and not _is_safe_public_url(url):
         return None
-    collection_source = (
-        record.get("collection_source") or default_collection_source
+    return canonical_post_item_url(
+        platform, url, post_id,
+        collection_source=collection_source,
+        require_exact_path=True,
     )
-    if collection_source == "douyin_jingxuan":
-        return _canonical_jingxuan_report_item(url, post_id, platform)
-    return canonical_item_url(platform, url, post_id)
 
 
 def _report_reference(
@@ -1365,40 +1354,52 @@ def _business_evidence_table(analysis, evidence_items) -> tuple[str, str]:
     return markdown, html
 
 
+def _render_business_card(
+    analysis, title: str, body_md: str, body_html: str, evidence_items=None
+) -> tuple[str, str]:
+    ev_md, ev_html = (
+        _business_evidence_table(analysis, evidence_items)
+        if evidence_items is not None
+        else ("", "")
+    )
+    md_block = f"**{md_escape_text(title)}**\n\n{body_md}" + (f"\n\n{ev_md}" if ev_md else "")
+    html_block = (
+        f'<div class="business-insight"><p><strong>{h_esc(title)}</strong></p>'
+        f"{body_html}{ev_html}</div>"
+    )
+    return md_block, html_block
+
+
+def _dual_limitations_block(title: str, limitations) -> tuple[str, str]:
+    safe_items = [x for x in limitations if isinstance(x, str) and x] if isinstance(limitations, list) else []
+    if not safe_items:
+        return "", ""
+    md = f"**{md_escape_text(title)}**\n\n" + "\n".join(f"- {md_escape_text(x)}" for x in safe_items)
+    html = f'<p class="note">{h_esc(title)}</p><ul class="tight">' + "".join(f"<li>{h_esc(x)}</li>" for x in safe_items) + "</ul>"
+    return md, html
+
+
+def _dual_plain_table(headers: list[str], rows: list[list[str]]) -> tuple[str, str]:
+    return (
+        md_table(headers, rows),
+        html_table(headers, [[Raw(h_esc(c)) for c in row] for row in rows]),
+    )
+
+
 def _business_positioning_block(analysis) -> tuple[str, str]:
     contract = _business_contract(analysis)
     positioning = contract.get("account_positioning") if contract else None
     if not isinstance(positioning, dict):
         return "", ""
-    md_blocks = ["**模型业务洞察：账号定位**"]
-    html_blocks = ['<p class="note">模型业务洞察：账号定位</p>']
-    rendered = 0
+    md_blocks, html_blocks = ["**模型业务洞察：账号定位**"], ['<p class="note">模型业务洞察：账号定位</p>']
     for field, label in _BUSINESS_POSITIONING_LABELS:
         claim = positioning.get(field)
-        if not isinstance(claim, dict):
-            continue
-        evidence_md, evidence_html = _business_evidence_table(
-            analysis, claim.get("evidence")
-        )
-        md_block = (
-            f"**{md_escape_text(label)}**\n\n"
-            f"{md_escape_text(claim.get('statement') or '—')}"
-        )
-        html_block = (
-            '<div class="business-insight">'
-            f"<p><strong>{h_esc(label)}</strong></p>"
-            f"<p>{h_esc(claim.get('statement') or '—')}</p>"
-        )
-        if evidence_md:
-            md_block += "\n\n" + evidence_md
-            html_block += evidence_html
-        html_block += "</div>"
-        md_blocks.append(md_block)
-        html_blocks.append(html_block)
-        rendered += 1
-    if not rendered:
-        return "", ""
-    return "\n\n".join(md_blocks), "".join(html_blocks)
+        if isinstance(claim, dict):
+            stmt = claim.get("statement") or "—"
+            m, h = _render_business_card(analysis, label, md_escape_text(stmt), f"<p>{h_esc(stmt)}</p>", claim.get("evidence"))
+            md_blocks.append(m)
+            html_blocks.append(h)
+    return ("\n\n".join(md_blocks), "".join(html_blocks)) if len(md_blocks) > 1 else ("", "")
 
 
 def _business_patterns_block(analysis, group: str) -> tuple[str, str]:
@@ -1408,52 +1409,23 @@ def _business_patterns_block(analysis, group: str) -> tuple[str, str]:
         return "", ""
     group_label = "高表现" if group == "high" else "低表现"
     md_blocks = [f"**模型业务洞察：{group_label}公开文案特征**"]
-    html_blocks = [
-        f'<p class="note">模型业务洞察：{h_esc(group_label)}公开文案特征</p>'
-    ]
-    rendered = 0
+    html_blocks = [f'<p class="note">模型业务洞察：{h_esc(group_label)}公开文案特征</p>']
     for pattern in patterns:
         if not isinstance(pattern, dict):
             continue
-        pattern_id = pattern.get("id")
-        if not isinstance(pattern_id, str) or not pattern_id.startswith(f"{group}-"):
+        pid = pattern.get("id")
+        if not isinstance(pid, str) or not pid.startswith(f"{group}-"):
             continue
-        label = _BUSINESS_PATTERN_LABELS.get(pattern_id, pattern_id)
+        label = _BUSINESS_PATTERN_LABELS.get(pid, pid)
         if pattern.get("observability") == "not_observable":
-            limitation = pattern.get("limitation") or "该公开文案特征不可核验。"
-            md_block = (
-                f"**{md_escape_text(label)}**\n\n"
-                f"> 可观测性限制：{md_escape_text(limitation)}"
-            )
-            html_block = (
-                '<div class="business-insight">'
-                f"<p><strong>{h_esc(label)}</strong></p>"
-                f'<p class="note">可观测性限制：{h_esc(limitation)}</p>'
-                "</div>"
-            )
+            lim = pattern.get("limitation") or "该公开文案特征不可核验。"
+            m, h = _render_business_card(analysis, label, f"> 可观测性限制：{md_escape_text(lim)}", f'<p class="note">可观测性限制：{h_esc(lim)}</p>')
         else:
-            evidence_md, evidence_html = _business_evidence_table(
-                analysis, pattern.get("evidence")
-            )
-            md_block = (
-                f"**{md_escape_text(label)}**\n\n"
-                f"{md_escape_text(pattern.get('statement') or '—')}"
-            )
-            html_block = (
-                '<div class="business-insight">'
-                f"<p><strong>{h_esc(label)}</strong></p>"
-                f"<p>{h_esc(pattern.get('statement') or '—')}</p>"
-            )
-            if evidence_md:
-                md_block += "\n\n" + evidence_md
-                html_block += evidence_html
-            html_block += "</div>"
-        md_blocks.append(md_block)
-        html_blocks.append(html_block)
-        rendered += 1
-    if not rendered:
-        return "", ""
-    return "\n\n".join(md_blocks), "".join(html_blocks)
+            stmt = pattern.get("statement") or "—"
+            m, h = _render_business_card(analysis, label, md_escape_text(stmt), f"<p>{h_esc(stmt)}</p>", pattern.get("evidence"))
+        md_blocks.append(m)
+        html_blocks.append(h)
+    return ("\n\n".join(md_blocks), "".join(html_blocks)) if len(md_blocks) > 1 else ("", "")
 
 
 def _business_modes_block(analysis) -> tuple[str, str]:
@@ -1461,29 +1433,14 @@ def _business_modes_block(analysis) -> tuple[str, str]:
     modes = contract.get("content_modes") if contract else None
     if not isinstance(modes, list) or not modes:
         return "", ""
-    md_blocks = ["**模型业务洞察：内容模式（5 项）**"]
-    html_blocks = ['<p class="note">模型业务洞察：内容模式（5 项）</p>']
+    md_blocks, html_blocks = ["**模型业务洞察：内容模式（5 项）**"], ['<p class="note">模型业务洞察：内容模式（5 项）</p>']
     for mode in modes:
-        if not isinstance(mode, dict):
-            continue
-        title = f"{mode.get('id') or '—'} · {mode.get('name') or '—'}"
-        evidence_md, evidence_html = _business_evidence_table(
-            analysis, mode.get("evidence")
-        )
-        md_block = (
-            f"**{md_escape_text(title)}**\n\n"
-            f"- 模式配方：{md_escape_text(mode.get('recipe') or '—')}"
-        )
-        html_block = (
-            '<div class="business-insight">'
-            f"<p><strong>{h_esc(title)}</strong></p>"
-            f"<p>模式配方：{h_esc(mode.get('recipe') or '—')}</p>"
-        )
-        if evidence_md:
-            md_block += "\n\n" + evidence_md
-            html_block += evidence_html
-        md_blocks.append(md_block)
-        html_blocks.append(html_block + "</div>")
+        if isinstance(mode, dict):
+            title = f"{mode.get('id') or '—'} · {mode.get('name') or '—'}"
+            recipe = mode.get("recipe") or "—"
+            m, h = _render_business_card(analysis, title, f"- 模式配方：{md_escape_text(recipe)}", f"<p>模式配方：{h_esc(recipe)}</p>", mode.get("evidence"))
+            md_blocks.append(m)
+            html_blocks.append(h)
     return "\n\n".join(md_blocks), "".join(html_blocks)
 
 
@@ -1491,95 +1448,43 @@ def _business_strategy_block(analysis) -> tuple[str, str]:
     contract = _business_contract(analysis)
     if contract is None:
         return "", ""
-    md_blocks = []
-    html_blocks = []
+    md_blocks, html_blocks = [], []
     topics = contract.get("topic_ideas")
     if isinstance(topics, list) and topics:
-        topic_md = ["**模型业务洞察：选题方向（10 项）**"]
-        topic_html = ['<p class="note">模型业务洞察：选题方向（10 项）</p>']
+        t_md, t_html = ["**模型业务洞察：选题方向（10 项）**"], ['<p class="note">模型业务洞察：选题方向（10 项）</p>']
         for topic in topics:
-            if not isinstance(topic, dict):
-                continue
-            title = f"{topic.get('id') or '—'} · {topic.get('title') or '—'}"
-            evidence_md, evidence_html = _business_evidence_table(
-                analysis, topic.get("evidence")
-            )
-            item_md = (
-                f"**{md_escape_text(title)}**\n\n"
-                f"- 依据：{md_escape_text(topic.get('rationale') or '—')}"
-            )
-            item_html = (
-                '<div class="business-insight">'
-                f"<p><strong>{h_esc(title)}</strong></p>"
-                f"<p>依据：{h_esc(topic.get('rationale') or '—')}</p>"
-            )
-            if evidence_md:
-                item_md += "\n\n" + evidence_md
-                item_html += evidence_html
-            topic_md.append(item_md)
-            topic_html.append(item_html + "</div>")
-        md_blocks.append("\n\n".join(topic_md))
-        html_blocks.append("".join(topic_html))
+            if isinstance(topic, dict):
+                title = f"{topic.get('id') or '—'} · {topic.get('title') or '—'}"
+                rat = topic.get("rationale") or "—"
+                m, h = _render_business_card(analysis, title, f"- 依据：{md_escape_text(rat)}", f"<p>依据：{h_esc(rat)}</p>", topic.get("evidence"))
+                t_md.append(m)
+                t_html.append(h)
+        md_blocks.append("\n\n".join(t_md))
+        html_blocks.append("".join(t_html))
 
     experiments = contract.get("experiments")
     if isinstance(experiments, list) and experiments:
-        experiment_md = ["**模型业务洞察：可验证实验（4 项）**"]
-        experiment_html = ['<p class="note">模型业务洞察：可验证实验（4 项）</p>']
-        for experiment in experiments:
-            if not isinstance(experiment, dict):
-                continue
-            title = (
-                f"{experiment.get('id') or '—'} · "
-                f"{experiment.get('hypothesis') or '—'}"
-            )
-            fields = [
-                ("实验变量", experiment.get("variable")),
-                ("控制条件", experiment.get("control")),
-                ("成功指标", experiment.get("success_metric")),
-                ("决策规则", experiment.get("decision_rule")),
-                ("观察窗口", experiment.get("window")),
-            ]
-            evidence_md, evidence_html = _business_evidence_table(
-                analysis, experiment.get("evidence")
-            )
-            item_md = f"**{md_escape_text(title)}**\n\n" + "\n".join(
-                f"- {md_escape_text(label)}：{md_escape_text(value or '—')}"
-                for label, value in fields
-            )
-            item_html = (
-                '<div class="business-insight">'
-                f"<p><strong>{h_esc(title)}</strong></p>"
-                "<ul class='tight'>"
-                + "".join(
-                    f"<li>{h_esc(label)}：{h_esc(value or '—')}</li>"
-                    for label, value in fields
-                )
-                + "</ul>"
-            )
-            if evidence_md:
-                item_md += "\n\n" + evidence_md
-                item_html += evidence_html
-            experiment_md.append(item_md)
-            experiment_html.append(item_html + "</div>")
-        md_blocks.append("\n\n".join(experiment_md))
-        html_blocks.append("".join(experiment_html))
+        e_md, e_html = ["**模型业务洞察：可验证实验（4 项）**"], ['<p class="note">模型业务洞察：可验证实验（4 项）</p>']
+        for exp in experiments:
+            if isinstance(exp, dict):
+                title = f"{exp.get('id') or '—'} · {exp.get('hypothesis') or '—'}"
+                fields = [
+                    ("实验变量", exp.get("variable")), ("控制条件", exp.get("control")),
+                    ("成功指标", exp.get("success_metric")), ("决策规则", exp.get("decision_rule")),
+                    ("观察窗口", exp.get("window")),
+                ]
+                b_md = "\n".join(f"- {md_escape_text(k)}：{md_escape_text(v or '—')}" for k, v in fields)
+                b_html = "<ul class='tight'>" + "".join(f"<li>{h_esc(k)}：{h_esc(v or '—')}</li>" for k, v in fields) + "</ul>"
+                m, h = _render_business_card(analysis, title, b_md, b_html, exp.get("evidence"))
+                e_md.append(m)
+                e_html.append(h)
+        md_blocks.append("\n\n".join(e_md))
+        html_blocks.append("".join(e_html))
 
-    limitations = contract.get("limitations")
-    safe_limitations = (
-        [item for item in limitations if isinstance(item, str) and item]
-        if isinstance(limitations, list)
-        else []
-    )
-    if safe_limitations:
-        md_blocks.append(
-            "**业务洞察限制**\n\n"
-            + "\n".join(f"- {md_escape_text(item)}" for item in safe_limitations)
-        )
-        html_blocks.append(
-            '<p class="note">业务洞察限制</p><ul class="tight">'
-            + "".join(f"<li>{h_esc(item)}</li>" for item in safe_limitations)
-            + "</ul>"
-        )
+    lim_md, lim_html = _dual_limitations_block("业务洞察限制", contract.get("limitations"))
+    if lim_md:
+        md_blocks.append(lim_md)
+        html_blocks.append(lim_html)
     return "\n\n".join(md_blocks), "".join(html_blocks)
 
 
@@ -1641,76 +1546,43 @@ def _performance_axes_block(analysis) -> tuple[str, str]:
     return md, html
 
 
-def build_high_performance(analysis) -> tuple[str, str]:
+def _build_performance_section(
+    analysis, *, group_key: str, pattern_group: str, selection_desc: str, group_label: str, take_tail: bool = False
+) -> tuple[str, str, str | None]:
     main_metric, metric_label, metric_note = _performance_metric_context(analysis)
     platform, collection_source = _performance_provenance_context(analysis)
-    high = analysis.get("high_performance")
-    low = analysis.get("low_performance")
-    display_high = (
-        high[:REPORT_REPRESENTATIVE_LIMIT]
-        if isinstance(high, list)
-        else high
+    items = analysis.get(group_key)
+    display_items = (
+        (items[-REPORT_REPRESENTATIVE_LIMIT:] if take_tail else items[:REPORT_REPRESENTATIVE_LIMIT])
+        if isinstance(items, list)
+        else items
     )
-    md, html = _render_perf_group(
-        display_high,
-        main_metric,
-        metric_label,
-        platform,
-        collection_source,
+    md, html = _render_perf_group(display_items, main_metric, metric_label, platform, collection_source)
+    if isinstance(items, list) and items:
+        audit = f"正文展示{selection_desc} {len(display_items)} 条；完整{group_label}共 {len(items)} 条，完整证据保存在 analysis.json。"
+        md, html = _append_report_block(md, html, f"> {audit}", f'<p class="note">{audit}</p>')
+    p_md, p_html = _business_patterns_block(analysis, pattern_group)
+    md, html = _append_report_block(md, html, p_md, p_html)
+    return md, html, metric_note
+
+
+def build_high_performance(analysis) -> tuple[str, str]:
+    md, html, metric_note = _build_performance_section(
+        analysis, group_key="high_performance", pattern_group="high", selection_desc="最具代表性的", group_label="高表现组"
     )
-    if isinstance(high, list) and high:
-        audit_md = (
-            f"> 正文展示最具代表性的 {len(display_high)} 条；完整高表现组共 "
-            f"{len(high)} 条，完整证据保存在 analysis.json。"
-        )
-        audit_html = (
-            '<p class="note">正文展示最具代表性的 '
-            f"{len(display_high)} 条；完整高表现组共 {len(high)} 条，"
-            "完整证据保存在 analysis.json。</p>"
-        )
-        md, html = _append_report_block(md, html, audit_md, audit_html)
-    pattern_md, pattern_html = _business_patterns_block(analysis, "high")
-    md, html = _append_report_block(md, html, pattern_md, pattern_html)
     axes_md, axes_html = _performance_axes_block(analysis)
     md, html = _append_report_block(md, html, axes_md, axes_html)
-    # 高低表现雷达图：对比两组在各指标上的均值形态（仅作形态对比，不构成因果）
-    radar = svg_high_low_radar(high, low, METRIC_FIELDS)
+    radar = svg_high_low_radar(analysis.get("high_performance"), analysis.get("low_performance"), METRIC_FIELDS)
     if radar:
-        md += ("\n\n**高低表现指标对比（雷达图）**\n\n"
-               "> 说明：以各组在各指标上的均值按列最大值归一化，仅作形态对比，不构成因果结论。")
+        md += "\n\n**高低表现指标对比（雷达图）**\n\n> 说明：以各组在各指标上的均值按列最大值归一化，仅作形态对比，不构成因果结论。"
         html += '<p class="note">高低表现指标对比（雷达图）</p>' + radar
     return _append_performance_note(md, html, metric_note)
 
 
 def build_low_performance(analysis) -> tuple[str, str]:
-    main_metric, metric_label, metric_note = _performance_metric_context(analysis)
-    platform, collection_source = _performance_provenance_context(analysis)
-    group = analysis.get("low_performance")
-    display_group = (
-        group[-REPORT_REPRESENTATIVE_LIMIT:]
-        if isinstance(group, list)
-        else group
+    md, html, metric_note = _build_performance_section(
+        analysis, group_key="low_performance", pattern_group="low", selection_desc="差异最明显的", group_label="低表现组", take_tail=True
     )
-    md, html = _render_perf_group(
-        display_group,
-        main_metric,
-        metric_label,
-        platform,
-        collection_source,
-    )
-    if isinstance(group, list) and group:
-        audit_md = (
-            f"> 正文展示差异最明显的 {len(display_group)} 条；完整低表现组共 "
-            f"{len(group)} 条，完整证据保存在 analysis.json。"
-        )
-        audit_html = (
-            '<p class="note">正文展示差异最明显的 '
-            f"{len(display_group)} 条；完整低表现组共 {len(group)} 条，"
-            "完整证据保存在 analysis.json。</p>"
-        )
-        md, html = _append_report_block(md, html, audit_md, audit_html)
-    pattern_md, pattern_html = _business_patterns_block(analysis, "low")
-    md, html = _append_report_block(md, html, pattern_md, pattern_html)
     return _append_performance_note(md, html, metric_note)
 
 
@@ -2033,16 +1905,9 @@ def _comment_semantic_insights_block(
             "result_sha256",
         ):
             summary_rows.append([field, _comment_scalar(provenance.get(field))])
-    md_parts.extend(["", md_table(["字段", "值"], summary_rows)])
-    html_parts.append(
-        html_table(
-            ["字段", "值"],
-            [
-                [Raw(h_esc(field)), Raw(h_esc(value))]
-                for field, value in summary_rows
-            ],
-        )
-    )
+    summary_md, summary_html = _dual_plain_table(["字段", "值"], summary_rows)
+    md_parts.extend(["", summary_md])
+    html_parts.append(summary_html)
 
     insights = semantic.get("insights")
     if isinstance(insights, dict):
@@ -2121,29 +1986,10 @@ def _comment_semantic_insights_block(
                 md_parts.extend(["", md_block])
                 html_parts.append(html_block + "</div>")
 
-    limitations = semantic.get("limitations")
-    safe_limitations = (
-        [value for value in limitations if isinstance(value, str) and value]
-        if isinstance(limitations, list)
-        else []
-    )
-    if safe_limitations:
-        md_parts.extend(
-            [
-                "",
-                "**评论语义限制**",
-                "",
-                "\n".join(f"- {md_escape_text(item)}" for item in safe_limitations),
-            ]
-        )
-        html_parts.extend(
-            [
-                '<p class="note">评论语义限制</p>',
-                '<ul class="tight">'
-                + "".join(f"<li>{h_esc(item)}</li>" for item in safe_limitations)
-                + "</ul>",
-            ]
-        )
+    lim_md, lim_html = _dual_limitations_block("评论语义限制", semantic.get("limitations"))
+    if lim_md:
+        md_parts.extend(["", lim_md])
+        html_parts.append(lim_html)
     return "\n".join(md_parts), "".join(html_parts)
 
 
@@ -2173,82 +2019,28 @@ def _comment_evidence_block(analysis: dict) -> tuple[str, str]:
         ],
         ["parent_coverage", coverage_label],
     ]
-    md_parts = ["### 评论证据（确定性）", "", md_table(["字段", "值"], summary_rows)]
-    html_parts = [
-        '<h3 class="subsection">评论证据（确定性）</h3>',
-        html_table(
-            ["字段", "值"],
-            [
-                [Raw(h_esc(field)), Raw(h_esc(value))]
-                for field, value in summary_rows
-            ],
-        ),
-    ]
+    summary_md, summary_html = _dual_plain_table(["字段", "值"], summary_rows)
+    md_parts = ["### 评论证据（确定性）", "", summary_md]
+    html_parts = ['<h3 class="subsection">评论证据（确定性）</h3>', summary_html]
 
     ledger = comments.get("collection_ledger")
     if isinstance(ledger, dict):
-        ledger_fields = (
-            "attempted_posts",
-            "comments_collected",
-            "empty_results",
-            "failures",
-            "per_post_limit",
-            "stop_reason",
-        )
-        rows = [
-            [field, _comment_scalar(ledger.get(field))]
-            for field in ledger_fields
-        ]
-        md_parts.extend(["", "**采集账本**", "", md_table(["字段", "值"], rows)])
-        html_parts.extend(
-            [
-                '<p class="note">采集账本</p>',
-                html_table(
-                    ["字段", "值"],
-                    [
-                        [Raw(h_esc(field)), Raw(h_esc(value))]
-                        for field, value in rows
-                    ],
-                ),
-            ]
-        )
+        ledger_fields = ("attempted_posts", "comments_collected", "empty_results", "failures", "per_post_limit", "stop_reason")
+        ledger_md, ledger_html = _dual_plain_table(["字段", "值"], [[f, _comment_scalar(ledger.get(f))] for f in ledger_fields])
+        md_parts.extend(["", "**采集账本**", "", ledger_md])
+        html_parts.extend(['<p class="note">采集账本</p>', ledger_html])
 
     field_coverage = comments.get("field_coverage")
     if isinstance(field_coverage, dict) and field_coverage:
-        rows = []
-        for field in ("author", "text", "likes", "published_at", "collected_at"):
-            evidence = field_coverage.get(field)
-            if not isinstance(evidence, dict):
-                continue
-            rows.append(
-                [
-                    field,
-                    _comment_scalar(evidence.get("present")),
-                    _comment_scalar(evidence.get("total")),
-                    fmt_float(evidence.get("rate"), 4),
-                ]
-            )
+        rows = [
+            [f, _comment_scalar(ev.get("present")), _comment_scalar(ev.get("total")), fmt_float(ev.get("rate"), 4)]
+            for f in ("author", "text", "likes", "published_at", "collected_at")
+            if isinstance((ev := field_coverage.get(f)), dict)
+        ]
         if rows:
-            md_parts.extend(
-                [
-                    "",
-                    "**字段覆盖率**",
-                    "",
-                    md_table(["字段", "present", "total", "rate"], rows),
-                ]
-            )
-            html_parts.extend(
-                [
-                    '<p class="note">字段覆盖率</p>',
-                    html_table(
-                        ["字段", "present", "total", "rate"],
-                        [
-                            [Raw(h_esc(value)) for value in row]
-                            for row in rows
-                        ],
-                    ),
-                ]
-            )
+            cov_md, cov_html = _dual_plain_table(["字段", "present", "total", "rate"], rows)
+            md_parts.extend(["", "**字段覆盖率**", "", cov_md])
+            html_parts.extend(['<p class="note">字段覆盖率</p>', cov_html])
 
     selection = comments.get("representative_selection")
     if isinstance(selection, dict):
@@ -2350,28 +2142,10 @@ def _comment_evidence_block(analysis: dict) -> tuple[str, str]:
         md_parts.extend(["", f"> {md_escape_text(semantic_note)}"])
         html_parts.append(f'<p class="note">{h_esc(semantic_note)}</p>')
 
-    limitations = comments.get("limitations")
-    if isinstance(limitations, list) and limitations:
-        safe_limitations = [
-            item for item in limitations if isinstance(item, str) and item
-        ]
-        if safe_limitations:
-            md_parts.extend(
-                [
-                    "",
-                    "**限制**",
-                    "",
-                    "\n".join(f"- {md_escape_text(item)}" for item in safe_limitations),
-                ]
-            )
-            html_parts.extend(
-                [
-                    '<p class="note">限制</p>',
-                    "<ul class='tight'>"
-                    + "".join(f"<li>{h_esc(item)}</li>" for item in safe_limitations)
-                    + "</ul>",
-                ]
-            )
+    lim_md, lim_html = _dual_limitations_block("限制", comments.get("limitations"))
+    if lim_md:
+        md_parts.extend(["", lim_md])
+        html_parts.append(lim_html)
     return "\n".join(md_parts), "".join(html_parts)
 
 
@@ -2520,88 +2294,43 @@ def build_sample_limits(analysis, profile) -> tuple[str, str]:
         if collection_source == AUTHORIZED_DOUYIN_SOURCE
         else PUBLIC_PAGE_DISCLAIMER
     )
-    md = md_table(["样本边界", "数值"], rows)
-    md += "\n\n> " + disclaimer
+    note_pairs: list[tuple[str, str]] = [(disclaimer, disclaimer)]
     if collection_source in INDEX_COLLECTION_SOURCES:
-        md += (
-            f"\n\n> 当前数据来自 `{collection_source}` 公开索引快照，属于非实时、非穷尽样本；"
-            "不能据此推断账号完整发布量或后台表现。"
-        )
+        note_pairs.append((
+            f"当前数据来自 `{collection_source}` 公开索引快照，属于非实时、非穷尽样本；不能据此推断账号完整发布量或后台表现。",
+            f"当前数据来自 {collection_source} 公开索引快照，属于非实时、非穷尽样本；不能据此推断账号完整发布量或后台表现。",
+        ))
         if collection_source == "douyin_search_index":
-            md += (
-                "\n\n> `idx-*` 是本地记录键；账号主页仅为证据锚点，"
-                "不是单条作品详情链接。"
-            )
+            note_pairs.append((
+                "`idx-*` 是本地记录键；账号主页仅为证据锚点，不是单条作品详情链接。",
+                "idx-* 是本地记录键；账号主页仅为证据锚点，不是单条作品详情链接。",
+            ))
     elif collection_source == AUTHORIZED_DOUYIN_SOURCE:
-        if meta.get("evidence_is_exhaustive") is True:
-            md += (
-                "\n\n> 当前数据来自账号本人授权 OpenAPI 公热视频列表；"
-                "覆盖账本已观察到官方末页，对该授权接口返回集合为穷尽遍历。"
-            )
-        else:
-            md += (
-                "\n\n> 当前数据来自账号本人授权 OpenAPI 公热视频列表；"
-                "尚未观察到官方末页，当前结果非穷尽。"
-            )
+        openapi_note = "当前数据来自账号本人授权 OpenAPI 公热视频列表；" + (
+            "覆盖账本已观察到官方末页，对该授权接口返回集合为穷尽遍历。"
+            if meta.get("evidence_is_exhaustive") is True
+            else "尚未观察到官方末页，当前结果非穷尽。"
+        )
+        note_pairs.append((openapi_note, openapi_note))
     coverage = meta.get("collection_coverage")
-    dynamic_status = (
-        coverage.get("dynamic_status")
-        if isinstance(coverage, dict)
-        else None
-    )
-    bilibili_dynamic_note = None
+    dynamic_status = coverage.get("dynamic_status") if isinstance(coverage, dict) else None
     if meta.get("platform") == "bilibili" and dynamic_status != "OBSERVED":
-        if dynamic_status:
-            bilibili_dynamic_note = (
-                f"B站动态入口状态为 {dynamic_status}；"
-                "当前样本可能遗漏仅出现在动态入口的公开视频。"
-            )
-        else:
-            bilibili_dynamic_note = (
-                "B站动态入口覆盖状态未记录（旧产物或未知）；无法确认动态入口是否完成，"
-                "当前样本可能遗漏仅出现在动态入口的公开视频。"
-            )
-        md += "\n\n> " + bilibili_dynamic_note
-    if hidden:
-        md += f"\n\n> 受限/不可见字段：{', '.join(hidden)}（相关指标覆盖率相应下调）。"
-    classification_note = (
-        "分类已完成严格覆盖校验。"
-        if _classification_is_completed(analysis)
-        else "分类字段由模型填充（可能为 pending-model）。"
-    )
-    md += ("\n\n> 默认排除置顶/转载/投放内容；统计仅基于有效样本，"
-           f"确定性数字由脚本计算，{classification_note}")
-
-    html = html_table(["样本边界", "数值"],
-                      [[Raw(h_esc(k)), Raw(h_esc(v))] for k, v in rows])
-    notes = [disclaimer]
-    if collection_source in INDEX_COLLECTION_SOURCES:
-        notes.append(
-            f"当前数据来自 {collection_source} 公开索引快照，属于非实时、非穷尽样本；"
-            "不能据此推断账号完整发布量或后台表现。"
+        bili_note = (
+            f"B站动态入口状态为 {dynamic_status}；当前样本可能遗漏仅出现在动态入口的公开视频。"
+            if dynamic_status
+            else "B站动态入口覆盖状态未记录（旧产物或未知）；无法确认动态入口是否完成，当前样本可能遗漏仅出现在动态入口的公开视频。"
         )
-        if collection_source == "douyin_search_index":
-            notes.append("idx-* 是本地记录键；账号主页仅为证据锚点，不是单条作品详情链接。")
-    elif collection_source == AUTHORIZED_DOUYIN_SOURCE:
-        if meta.get("evidence_is_exhaustive") is True:
-            notes.append(
-                "当前数据来自账号本人授权 OpenAPI 公热视频列表；"
-                "覆盖账本已观察到官方末页，对该授权接口返回集合为穷尽遍历。"
-            )
-        else:
-            notes.append(
-                "当前数据来自账号本人授权 OpenAPI 公热视频列表；"
-                "尚未观察到官方末页，当前结果非穷尽。"
-            )
-    if bilibili_dynamic_note is not None:
-        notes.append(bilibili_dynamic_note)
+        note_pairs.append((bili_note, bili_note))
     if hidden:
-        notes.append("受限/不可见字段：" + ", ".join(hidden) + "（相关指标覆盖率相应下调）。")
-    notes.append(
-        "默认排除置顶/转载/投放内容；统计仅基于有效样本，确定性数字由脚本计算，"
-        + classification_note
-    )
-    html += "".join(f'<p class="note">{h_esc(n)}</p>' for n in notes)
+        h_note = f"受限/不可见字段：{', '.join(hidden)}（相关指标覆盖率相应下调）。"
+        note_pairs.append((h_note, h_note))
+    cls_note = "分类已完成严格覆盖校验。" if _classification_is_completed(analysis) else "分类字段由模型填充（可能为 pending-model）。"
+    tail = f"默认排除置顶/转载/投放内容；统计仅基于有效样本，确定性数字由脚本计算，{cls_note}"
+    note_pairs.append((tail, tail))
+
+    table_md, table_html = _dual_plain_table(["样本边界", "数值"], rows)
+    md = table_md + "".join(f"\n\n> {m_note}" for m_note, _ in note_pairs)
+    html = table_html + "".join(f'<p class="note">{h_esc(h_note)}</p>' for _, h_note in note_pairs)
     return md, html
 
 

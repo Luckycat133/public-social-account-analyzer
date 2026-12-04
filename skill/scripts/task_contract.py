@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import secrets
 import unicodedata
@@ -194,3 +195,30 @@ def account_output_key(platform: str, canonical_url: str) -> str:
     identity = path.rsplit("/", 1)[-1]
     material = (identity or canonical_url).encode("utf-8")
     return hashlib.sha256(material).hexdigest()[:12]
+
+
+
+class DuplicateJSONKeyError(ValueError):
+    """Raised when a JSON object repeats a key."""
+
+
+def _reject_nonfinite_json_constant(value: str) -> object:
+    raise ValueError(f"non-standard numeric constant {value}")
+
+
+def _reject_duplicate_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise DuplicateJSONKeyError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def strict_json_loads(text: str) -> object:
+    """Parse JSON while rejecting NaN/Infinity constants and duplicate object keys."""
+    return json.loads(
+        text,
+        parse_constant=_reject_nonfinite_json_constant,
+        object_pairs_hook=_reject_duplicate_json_pairs,
+    )

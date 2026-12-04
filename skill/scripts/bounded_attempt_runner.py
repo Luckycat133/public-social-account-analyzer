@@ -1,19 +1,17 @@
-"""Shared bounded retry loop for immutable collection attempts.
-
-Platform wrappers own their collection command and protection policy.  This
-module owns only the invariant mechanics: fresh attempt workspaces, sealed
-metadata reads, evidence-based selection, and fixed backoff.
-"""
+"""Shared bounded retry loop and CLI mechanics for immutable collection attempts."""
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
+from collectors._constants import PUBLIC_ALL_DEFAULT_MAX_ITEMS
 from immutable_workspace import (
     COLLECTION_ARTIFACTS, VerifiedWorkspaceReader, WorkspaceError, ensure_container,
 )
@@ -35,6 +33,25 @@ class AttemptRunResult:
     attempt_count: int
     selected_workspace: Path
     selected_task: Task
+
+
+@dataclass(frozen=True)
+class RetryResult:
+    success: bool
+    attempt_count: int
+    selected_workspace: Path
+    stop_reason: str | None
+    task_status: str | None = None
+
+
+@dataclass(frozen=True)
+class DiagnosticRetryResult:
+    success: bool
+    attempt_count: int
+    selected_workspace: Path
+    stop_reason: str | None
+    diagnostic_code: str | None = None
+    task_status: str | None = None
 
 
 class AttemptCommandError(ValueError):
@@ -79,6 +96,129 @@ def default_task_score(task: Task, attempt: int) -> tuple[int, int, int, int]:
         int(coverage.get("is_exhaustive") is True),
         -attempt,
     )
+
+
+def _opt_str(value: object) -> str | None:
+    return value if isinstance(value, str) or value is None else str(value)
+
+
+def to_retry_result(
+    result: AttemptRunResult, *, include_diagnostic: bool = False
+) -> RetryResult | DiagnosticRetryResult:
+    task = result.selected_task
+    stop = None if result.success else _opt_str(task.get("stop_reason"))
+    status = "COMPLETED" if result.success else _opt_str(task.get("task_status"))
+    if include_diagnostic:
+        diag = None if result.success else _opt_str(task.get("diagnostic_code"))
+        return DiagnosticRetryResult(
+            result.success, result.attempt_count, result.selected_workspace, stop, diag, status
+        )
+    return RetryResult(
+        result.success, result.attempt_count, result.selected_workspace, stop, status
+    )
+
+
+def log_attempt_summary(
+    attempt: int,
+    max_attempts: int,
+    workspace: Path,
+    task: Task,
+    *,
+    include_collected_count: bool = False,
+) -> None:
+    coverage = task.get("collection_coverage")
+    coverage = coverage if isinstance(coverage, dict) else {}
+    code = task.get("platform_response_code")
+    line = (
+        f"attempt={attempt}/{max_attempts} workspace={workspace} "
+        f"task_status={task.get('task_status') or 'INVALID'} "
+        f"stop_reason={task.get('stop_reason') or 'null'} "
+        f"diagnostic_code={task.get('diagnostic_code') or 'null'} "
+        f"platform_response_code={code if type(code) is int else 'null'} "
+        f"is_exhaustive={str(coverage.get('is_exhaustive') is True).lower()}"
+    )
+    if include_collected_count:
+        line += f" collected_count={task.get('collected_count') or 0}"
+    print(line)
+
+
+def build_complete_collect_command(
+    script: Path,
+    url: str,
+    workspace: Path,
+    *,
+    max_items: int,
+    extra_budget_args: Sequence[str] = (),
+    date_from: str | None = None,
+    date_to: str | None = None,
+    analysis_goal: str | None = None,
+    include_comments: bool = False,
+    extra_tail_args: Sequence[str] = (),
+) -> list[str]:
+    cmd = [
+        sys.executable, str(script), url, "--all", "--max-items", str(max_items),
+        *extra_budget_args, "--out", str(workspace),
+    ]
+    for flag, val in (
+        ("--date-from", date_from),
+        ("--date-to", date_to),
+        ("--analysis-goal", analysis_goal),
+    ):
+        if val is not None:
+            cmd.extend([flag, val])
+    if include_comments:
+        cmd.append("--comments")
+    cmd.extend(extra_tail_args)
+    return cmd
+
+
+def add_common_complete_arguments(
+    parser: argparse.ArgumentParser, *, url_help: str
+) -> None:
+    parser.add_argument("url", help=url_help)
+    parser.add_argument("--out-prefix", required=True, type=Path)
+    parser.add_argument("--max-items", type=int, default=PUBLIC_ALL_DEFAULT_MAX_ITEMS)
+    parser.add_argument("--max-attempts", type=int, default=3)
+    parser.add_argument("--date-from", default=None)
+    parser.add_argument("--date-to", default=None)
+    parser.add_argument("--analysis-goal", default=None)
+    parser.add_argument("--comments", action="store_true")
+
+
+def report_complete_cli_result(
+    invoke: Callable[[], RetryResult | DiagnosticRetryResult],
+    *,
+    include_diagnostic: bool = False,
+) -> int:
+    try:
+        result = invoke()
+    except AttemptCommitIndeterminate as exc:
+        print(f"[INDETERMINATE] {exc}", file=sys.stderr)
+        return 4
+    except ValueError as exc:
+        print(f"[FAILED] {exc}", file=sys.stderr)
+        return 2
+    if result.success:
+        print(f"[OK] selected_workspace={result.selected_workspace}")
+        return 0
+    diag = (
+        f" diagnostic_code={getattr(result, 'diagnostic_code', None) or 'null'}"
+        if include_diagnostic
+        else ""
+    )
+    if result.task_status == "PARTIAL":
+        print(
+            f"[PARTIAL] selected_workspace={result.selected_workspace} "
+            f"task_status=PARTIAL stop_reason={result.stop_reason or 'null'}{diag}"
+        )
+        return 0
+    print(
+        f"[FAILED] selected_workspace={result.selected_workspace} "
+        f"task_status={result.task_status or 'INVALID'} "
+        f"stop_reason={result.stop_reason or 'INVALID'}{diag}",
+        file=sys.stderr,
+    )
+    return 3
 
 
 def run_bounded_attempts(

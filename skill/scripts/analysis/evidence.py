@@ -33,19 +33,42 @@ def _canonical_jingxuan_item_url(
     return f"https://jingxuan.douyin.com/m/video/{expected}"
 
 
-def _canonical_post_evidence_url(p: Dict[str, Any]) -> Optional[str]:
-    item_url_known = p.get("item_url_known", bool(p.get("post_url")))
-    if item_url_known is not True:
+def canonical_post_item_url(
+    platform: Any,
+    candidate: Any,
+    post_id: Any,
+    *,
+    collection_source: Any = None,
+    require_exact_path: bool = False,
+) -> Optional[str]:
+    """Validate one canonical item URL across standard and Jingxuan sources."""
+    if not isinstance(platform, str) or not platform or not str(post_id or "").strip():
         return None
-    candidate = p.get("post_url")
-    if p.get("collection_source") == "douyin_jingxuan":
-        if p.get("platform") != "douyin":
+    if collection_source == "douyin_jingxuan":
+        if platform != "douyin":
             return None
-        return _canonical_jingxuan_item_url(candidate, p.get("post_id"))
-    platform = p.get("platform")
-    if not isinstance(platform, str) or not platform:
+        resolved = _canonical_jingxuan_item_url(candidate, post_id)
+        if resolved is None:
+            return None
+        if require_exact_path and (
+            not isinstance(candidate, str)
+            or any(token in candidate for token in ("?", "#"))
+            or urlsplit(candidate).path != f"/m/video/{str(post_id).strip()}"
+        ):
+            return None
+        return resolved
+    return canonical_item_url(platform, candidate, post_id)
+
+
+def _canonical_post_evidence_url(p: Dict[str, Any]) -> Optional[str]:
+    if p.get("item_url_known", bool(p.get("post_url"))) is not True:
         return None
-    return canonical_item_url(platform, candidate, p.get("post_id"))
+    return canonical_post_item_url(
+        p.get("platform"),
+        p.get("post_url"),
+        p.get("post_id"),
+        collection_source=p.get("collection_source"),
+    )
 
 
 def _is_coherent_search_index_record(p: Dict[str, Any]) -> bool:

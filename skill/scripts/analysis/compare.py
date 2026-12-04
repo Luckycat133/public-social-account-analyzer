@@ -20,7 +20,7 @@ from immutable_workspace import (
     preflight_workspace_target, reject_workspace_overlap,
 )
 from run_pipeline import COLLECTION_ARTIFACTS
-from task_contract import ANALYZABLE_TASK_STATUSES
+from task_contract import ANALYZABLE_TASK_STATUSES, DuplicateJSONKeyError, strict_json_loads
 
 ARTIFACT = "comparison.json"
 METRICS = ("likes", "comments", "shares")
@@ -35,22 +35,14 @@ class ComparisonError(ValueError):
 
 
 def _object(payload: bytes) -> dict:
-    def unique_keys(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ComparisonError("duplicate JSON key")
-            result[key] = value
-        return result
-
-    def reject_constant(_):
-        raise ComparisonError("non-finite JSON constant")
-
     try:
-        value = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_keys,
-                           parse_constant=reject_constant)
+        value = strict_json_loads(payload.decode("utf-8"))
+    except DuplicateJSONKeyError as exc:
+        raise ComparisonError("duplicate JSON key") from exc
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ComparisonError("invalid JSON object") from exc
+    except ValueError as exc:
+        raise ComparisonError("non-finite JSON constant") from exc
     if not isinstance(value, dict):
         raise ComparisonError("invalid JSON object")
     return value
@@ -283,32 +275,56 @@ def _encode(value: dict) -> bytes:
     return (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
 
 
+def seal_or_verify_json_delivery(
+    sources: list[str],
+    output: str,
+    *,
+    allowed_source_artifacts,
+    artifact_name: str,
+    build_payload,
+    error_cls: type[ValueError],
+    mismatch_message: str,
+    verify: bool = False,
+) -> str:
+    """Open verified input workspaces and either seal a new artifact or verify an existing one."""
+    if not verify:
+        output = preflight_workspace_target(output)
+    for path in sources:
+        reject_workspace_overlap(path, output)
+    with ExitStack() as stack:
+        readers = [
+            stack.enter_context(VerifiedWorkspaceReader.open(path, allowed_artifacts=allowed_source_artifacts))
+            for path in sources
+        ]
+        expected = _encode(build_payload(readers))
+        if verify:
+            delivery = stack.enter_context(VerifiedWorkspaceReader.open(output, allowed_artifacts={artifact_name}))
+            if _encode(_object(delivery.read(artifact_name).payload)) != expected:
+                raise error_cls(mismatch_message)
+            delivery.verify_unchanged()
+            digest = delivery.source_digest
+        else:
+            delivery = stack.enter_context(ImmutableWorkspace.reserve(output, allowed_artifacts={artifact_name}))
+            with delivery.open_binary(artifact_name) as stream:
+                stream.write(expected)
+        for reader in readers:
+            reader.verify_unchanged()
+        return digest if verify else delivery.commit()
+
+
 def run(mode: str, boundaries: list[str], collections: list[str], output: str, *, verify: bool = False) -> str:
     """Emit an immutable structured delivery, or recompute its exact schema from evidence."""
     if len(collections) > MAX_COLLECTIONS:
         raise ComparisonError("too many input collections")
-    if not verify:
-        output = preflight_workspace_target(output)
-    for path in collections:
-        reject_workspace_overlap(path, output)
-    with ExitStack() as stack:
-        readers = [stack.enter_context(VerifiedWorkspaceReader.open(path, allowed_artifacts=COLLECTION_ARTIFACTS))
-                   for path in collections]
-        expected = _encode(_build(readers, mode, boundaries))
-        if verify:
-            delivery = stack.enter_context(VerifiedWorkspaceReader.open(output, allowed_artifacts={ARTIFACT}))
-            actual = _object(delivery.read(ARTIFACT).payload)
-            if _encode(actual) != expected:
-                raise ComparisonError("comparison schema/evidence mismatch")
-            delivery.verify_unchanged()
-            result = delivery.source_digest
-        else:
-            delivery = stack.enter_context(ImmutableWorkspace.reserve(output, allowed_artifacts={ARTIFACT}))
-            with delivery.open_binary(ARTIFACT) as stream:
-                stream.write(expected)
-        for reader in readers:
-            reader.verify_unchanged()
-        return result if verify else delivery.commit()
+    return seal_or_verify_json_delivery(
+        collections, output,
+        allowed_source_artifacts=COLLECTION_ARTIFACTS,
+        artifact_name=ARTIFACT,
+        build_payload=lambda readers: _build(readers, mode, boundaries),
+        error_cls=ComparisonError,
+        mismatch_message="comparison schema/evidence mismatch",
+        verify=verify,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -12,7 +12,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from analysis.analyze import analyze_in_memory
-from analysis.compare import ComparisonError, _encode, _object
+from analysis.compare import ComparisonError, _encode, _object, seal_or_verify_json_delivery
 from analysis.normalize import normalize_in_memory
 from collectors.url_policy import canonical_item_url, canonical_profile_url
 from immutable_workspace import (
@@ -196,27 +196,15 @@ def run(sources: list[str], output: str, *, verify: bool = False) -> str:
     """Write a new immutable library, or recompute from its input workspaces."""
     if not 1 <= len(sources) <= MAX_SOURCES:
         raise PatternLibraryError("provide 1–16 sealed analysis workspaces")
-    if not verify:
-        output = preflight_workspace_target(output)
-    for source in sources:
-        reject_workspace_overlap(source, output)
-    with ExitStack() as stack:
-        readers = [stack.enter_context(VerifiedWorkspaceReader.open(path, allowed_artifacts=ANALYSIS_ARTIFACTS))
-                   for path in sources]
-        expected = _encode(_build(readers))
-        if verify:
-            delivery = stack.enter_context(VerifiedWorkspaceReader.open(output, allowed_artifacts={ARTIFACT}))
-            if _encode(_object(delivery.read(ARTIFACT).payload)) != expected:
-                raise PatternLibraryError("pattern library schema/evidence mismatch")
-            delivery.verify_unchanged()
-            digest = delivery.source_digest
-        else:
-            delivery = stack.enter_context(ImmutableWorkspace.reserve(output, allowed_artifacts={ARTIFACT}))
-            with delivery.open_binary(ARTIFACT) as stream:
-                stream.write(expected)
-        for reader in readers:
-            reader.verify_unchanged()
-        return digest if verify else delivery.commit()
+    return seal_or_verify_json_delivery(
+        sources, output,
+        allowed_source_artifacts=ANALYSIS_ARTIFACTS,
+        artifact_name=ARTIFACT,
+        build_payload=_build,
+        error_cls=PatternLibraryError,
+        mismatch_message="pattern library schema/evidence mismatch",
+        verify=verify,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

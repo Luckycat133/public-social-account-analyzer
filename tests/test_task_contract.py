@@ -139,3 +139,17 @@ def test_account_output_key_hashes_all_platform_identities(
     key = contract.account_output_key(platform, url)
     assert re.fullmatch(r"[0-9a-f]{12}", key)
     assert key != identity
+
+
+
+def test_strict_json_loads_rejects_duplicate_keys_and_nonfinite_constants():
+    import pytest
+    from task_contract import DuplicateJSONKeyError, strict_json_loads
+
+    assert strict_json_loads('{"a": 1, "b": [2, 3]}') == {"a": 1, "b": [2, 3]}
+    with pytest.raises(DuplicateJSONKeyError):
+        strict_json_loads('{"a": 1, "a": 2}')
+    with pytest.raises(ValueError, match="non-standard numeric constant"):
+        strict_json_loads('{"a": NaN}')
+    with pytest.raises(ValueError, match="non-standard numeric constant"):
+        strict_json_loads('{"a": Infinity}')
