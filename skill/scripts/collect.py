@@ -1,18 +1,6 @@
 #!/usr/bin/env python3
 """采集入口:根据平台路由到对应采集器,采集账号资料与内容列表/详情。
 对应 PRD FR-001~FR-009。
-
-    用法:
-    python scripts/collect.py <账号主页URL> [--limit N] [--out DIR] [--comments]
-        [--date-from YYYY-MM-DD] [--date-to YYYY-MM-DD] [--browser-fallback]
-
-    说明:
-    - 通过 `from collectors.base import` / `from collectors.bilibili import` 导入
-      (需 scripts/ 在 sys.path,且 scripts/collectors/__init__.py 存在,本文件已自动处理)。
-    - 抖音/微博适配器若未实现,自动跳过(不会报错)。
-    - 输出到 workspace/<platform>-<account>-<date>/ 下:
-      source/profile.json、source/posts.jsonl、normalized-posts.csv、collection-report.md、task.json。
-    - task.json 记录 task_status 与 stop_reason(见 references/exceptions.md §1)。
 """
 from __future__ import annotations
 
@@ -27,9 +15,10 @@ import os
 import re
 import stat
 import sys
+from datetime import datetime, timezone, timedelta
+from typing import Any
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone, timedelta
 
 # 让脚本可直接运行:把 scripts/collectors/ 与 scripts/ 都加入 sys.path,
 # 以支持采集器内的平级 `from base import` / `from bilibili import`。
@@ -49,16 +38,14 @@ from collectors._douyin_detail_contract import (  # noqa: E402
     set_detail_contract,
 )
 from collectors._constants import (  # noqa: E402
-    DOUYIN_BROWSER_VISIBLE_RESTRICTION_MARKER_VALUES,
-    DOUYIN_BROWSER_VISIBLE_RESTRICTION_SOURCE,
+    BILIBILI_DYNAMIC_STATUSES as _BILIBILI_DYNAMIC_STATUSES,
+    BILIBILI_REGULAR_SOURCES as _BILIBILI_REGULAR_SOURCES,
     PUBLIC_ALL_DEFAULT_MAX_ITEMS,
     PUBLIC_ALL_DEFAULT_MAX_SCROLLS,
     PUBLIC_ALL_DEFAULT_MAX_SECONDS,
-    PUBLIC_ALL_HARD_MAX_ITEMS,
-    PUBLIC_ALL_HARD_MAX_SCROLLS,
-    PUBLIC_ALL_HARD_MAX_SECONDS,
     PUBLIC_LIMIT_DEFAULT,
     PUBLIC_LIMIT_MAX,
+    sanitize_collection_coverage,
     validate_public_all_budgets,
     validate_public_limit,
 )
@@ -88,11 +75,16 @@ from task_contract import (  # noqa: E402
     account_output_key,
     new_task_id,
     resolve_profile_url,
+    safe_diagnostic_code as _safe_diagnostic_code,
+    safe_platform_response_code as _safe_platform_response_code,
+    strict_json_loads as _strict_resume_json,
     validate_analysis_goal,
 )
 from csv_contract import (  # noqa: E402
-    DEFAULT_COLLECTION_FIELDS, collect_csv_fieldnames,
-    deserialize_csv_row, serialize_csv_row,
+    DEFAULT_COLLECTION_FIELDS,
+    collect_csv_fieldnames,
+    deserialize_csv_row,
+    serialize_csv_row,
 )
 from execution_timing import ExecutionTimer  # noqa: E402
 from skill_metadata import skill_contract_sha256, skill_release  # noqa: E402
@@ -103,9 +95,6 @@ _BEIJING = timezone(timedelta(hours=8))
 
 
 def _follow_bilibili_short_link(value: str) -> str:
-    # b23.tv does not honor HEAD (returns the short URL itself on 302/405),
-    # so use GET. urllib's default HTTPRedirectHandler follows the 302 to
-    # the public space.bilibili.com/<uid> page.
     request = urllib.request.Request(
         value,
         method="GET",
@@ -118,7 +107,7 @@ def _follow_bilibili_short_link(value: str) -> str:
 def canonicalize_entry_url(value: str, redirect_resolver=None) -> str:
     """Resolve Bilibili profile short links without widening platform routing."""
     host = urllib.parse.urlsplit(value.strip()).hostname if isinstance(value, str) else None
-    if host == "b23.tv" or host == "space.bilibili.com":
+    if host in {"b23.tv", "space.bilibili.com"}:
         return resolve_profile_url(
             value,
             redirect_resolver=redirect_resolver or _follow_bilibili_short_link,
@@ -139,7 +128,7 @@ def _url_defaults_to_complete_collection(value: str) -> bool:
         "v.douyin.com",
     }
 
-# 任务级 stop_reason 语义对齐 references/exceptions.md §1；枚举见 collection-schema.md §9.2
+
 SR_UNSUPPORTED = "UNSUPPORTED_PLATFORM"
 SR_ADAPTER_UNAVAILABLE = "ADAPTER_UNAVAILABLE"
 SR_LOGIN = "LOGIN_REQUIRED"
@@ -158,22 +147,14 @@ _INDETERMINATE_MESSAGE = (
 )
 
 _DETAIL_FIELDS = P0_DETAIL_FIELDS
-
-# 适配器异常类 → stop_reason 映射(按异常属性 / 类名兜底)
-# 已知 stop_reason 集合,用于从异常消息前缀 [REASON] 兜底识别
 _KNOWN_STOP_REASONS = frozenset({
     SR_UNSUPPORTED, SR_ADAPTER_UNAVAILABLE, SR_LOGIN, SR_VERIFICATION,
     SR_ACCOUNT_UNAVAILABLE, SR_ACCESS_RESTRICTED, SR_RATE_LIMITED,
-    SR_PARSER_FAILED,
-    SR_NO_PUBLIC_CONTENT, SR_INTERNAL,
+    SR_PARSER_FAILED, SR_NO_PUBLIC_CONTENT, SR_INTERNAL,
 })
 _TASK_PROTECTION_REASONS = frozenset({
-    SR_LOGIN,
-    SR_VERIFICATION,
-    SR_ACCESS_RESTRICTED,
-    SR_RATE_LIMITED,
+    SR_LOGIN, SR_VERIFICATION, SR_ACCESS_RESTRICTED, SR_RATE_LIMITED,
 })
-
 _ERROR_STAGE_MESSAGES = {
     "check_access": "访问检查不可用",
     "collect_post_list": "内容列表采集不可用",
@@ -187,22 +168,16 @@ _REPORT_ERROR_CODES = _KNOWN_STOP_REASONS | {
     "POST_UNAVAILABLE",
     "COMMENTS_UNAVAILABLE",
 }
-_BILIBILI_REGULAR_SOURCES = frozenset({"medialist", "arc", "search"})
-_BILIBILI_DYNAMIC_STATUSES = frozenset({
-    "NOT_ATTEMPTED",
-    "UNAVAILABLE",
-    "OBSERVED",
-    SR_LOGIN,
-    SR_VERIFICATION,
-    SR_ACCESS_RESTRICTED,
-    SR_RATE_LIMITED,
-    SR_PARSER_FAILED,
-    SR_INTERNAL,
-})
 _MAX_COMMENT_ARTIFACT_BYTES = 16 * 1024 * 1024
 _MAX_RESUME_ARTIFACT_BYTES = 64 * 1024 * 1024
 _ACTIVE_RESERVATIONS: contextvars.ContextVar[list | None] = contextvars.ContextVar(
     "active_workspace_reservations", default=None
+)
+_WORKSPACE_IDENTITY_EXCEPTIONS = (
+    WorkspaceCapabilityError,
+    WorkspaceExistsError,
+    WorkspaceIdentityError,
+    WorkspaceVerificationError,
 )
 
 
@@ -211,19 +186,61 @@ def _event_timestamp() -> str:
     return datetime.now(_BEIJING).isoformat()
 
 
-def _stop_reason_from_exc(e: Exception) -> str:
-    """从适配器异常中提取 stop_reason;无法识别时 INTERNAL_ERROR。
+def _make_error_entry(
+    stage: str,
+    error_code: str,
+    *,
+    url: str | None = None,
+    message: str | None = None,
+    occurred_at: str | None = None,
+    diagnostic_code: str | None = None,
+    platform_response_code: int | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "url": url,
+        "stage": stage,
+        "error_code": error_code,
+        "message": _ERROR_STAGE_MESSAGES[stage] if message is None else message,
+        "occurred_at": _event_timestamp() if occurred_at is None else occurred_at,
+        "retryable": False,
+    }
+    if isinstance(diagnostic_code, str) and diagnostic_code:
+        entry["diagnostic_code"] = diagnostic_code
+    if platform_response_code is not None:
+        entry["platform_response_code"] = platform_response_code
+    return entry
 
-    优先级:
-    1. 异常的 .stop_reason 属性(BilibiliError / DouyinError 使用)
-    2. 异常消息中的 [REASON] 前缀(WeiboCollector 的 RuntimeError 使用)
-    3. 兜底 INTERNAL_ERROR
-    """
+
+def _append_error_entry(
+    error_log: list[dict],
+    stage: str,
+    error_code: str,
+    *,
+    url: str | None = None,
+    message: str | None = None,
+    occurred_at: str | None = None,
+    diagnostic_code: str | None = None,
+    platform_response_code: int | None = None,
+) -> None:
+    error_log.append(
+        _make_error_entry(
+            stage,
+            error_code,
+            url=url,
+            message=message,
+            occurred_at=occurred_at,
+            diagnostic_code=diagnostic_code,
+            platform_response_code=platform_response_code,
+        )
+    )
+
+
+def _stop_reason_from_exc(e: Exception) -> str:
+    """从适配器异常中提取 stop_reason;无法识别时 INTERNAL_ERROR。"""
     reason = getattr(e, "stop_reason", None)
     if isinstance(reason, str) and reason in _KNOWN_STOP_REASONS:
         return reason
-    msg = str(e)
-    m = re.search(r"\[([A-Z_]+)\]", msg)
+    m = re.search(r"\[([A-Z_]+)\]", str(e))
     if m and m.group(1) in _KNOWN_STOP_REASONS:
         return m.group(1)
     return SR_INTERNAL
@@ -284,8 +301,20 @@ def _pick(adapters: list[BaseCollector], url: str) -> BaseCollector | None:
 
 def _vis_count(profile: dict) -> int:
     vis = profile.get("field_visibility") or {}
-    # field_visibility 取值见 collection-schema.md §8；保留对 "public" 的兼容兜底
     return sum(1 for v in vis.values() if v in ("visible", "partial", "public"))
+
+
+def _open_output_text(
+    reservation: _WorkspaceReservation | None,
+    relative_path: str,
+    fallback_path: str,
+    *,
+    newline: str | None = None,
+):
+    if reservation is not None:
+        kwargs = {"newline": newline} if newline is not None else {}
+        return reservation.open_text(relative_path, **kwargs)
+    return open(fallback_path, "w", newline=newline, encoding="utf-8")
 
 
 def _write_csv(
@@ -295,12 +324,8 @@ def _write_csv(
     reservation: _WorkspaceReservation | None = None,
 ) -> None:
     keys = collect_csv_fieldnames(posts) if posts else list(DEFAULT_COLLECTION_FIELDS)
-    handle = (
-        reservation.open_text(os.path.relpath(path, reservation.path), newline="")
-        if reservation is not None
-        else open(path, "w", newline="", encoding="utf-8")
-    )
-    with handle as f:
+    rel = os.path.relpath(path, reservation.path) if reservation is not None else path
+    with _open_output_text(reservation, rel, path, newline="") as f:
         w = csv.DictWriter(f, fieldnames=keys)
         w.writeheader()
         for p in posts:
@@ -308,42 +333,42 @@ def _write_csv(
 
 
 def _parse_date(s: str | None) -> str | None:
-    """把 --date-from/--date-to 规范化为 +08:00 ISO 8601(中国平台默认时区)。
-
-    接受 YYYY-MM-DD(自动补 00:00:00 起始 / 23:59:59 结束)或完整 ISO。
-    无法解析时返回 None,由调用方决定是否拒绝。
-    """
-    if not s:
+    """把 --date-from/--date-to 规范化为 +08:00 ISO 8601(中国平台默认时区)。"""
+    if not isinstance(s, str) or not s.strip():
         return None
     s = s.strip()
-    # Python 3.9 的 fromisoformat 不支持 'Z' 后缀,规范化为 +00:00(见 CASE-004)
-    if s.endswith("Z"):
+    if s.endswith(("Z", "z")):
         s = s[:-1] + "+00:00"
-    # 已带时区的 ISO 直接接受
     try:
         dt = datetime.fromisoformat(s)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=_BEIJING)
+        dt = dt.replace(tzinfo=_BEIJING) if dt.tzinfo is None else dt.astimezone(_BEIJING)
         return dt.isoformat()
     except ValueError:
         pass
-    # YYYY-MM-DD → 起/止
     m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})$", s)
     if m:
-        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        return datetime(y, mo, d, tzinfo=_BEIJING).isoformat()
+        try:
+            return datetime(
+                int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=_BEIJING
+            ).isoformat()
+        except ValueError:
+            return None
     return None
 
 
 def _default_date_to(date_to_raw: str | None) -> str | None:
     """--date-to 为 YYYY-MM-DD 时补到当日 23:59:59 +08:00。"""
-    if not date_to_raw:
+    if not isinstance(date_to_raw, str) or not date_to_raw.strip():
         return None
     s = date_to_raw.strip()
-    if re.match(r"^\d{4}-\d{1,2}-\d{1,2}$", s):
-        m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})$", s)
-        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        return datetime(y, mo, d, 23, 59, 59, tzinfo=_BEIJING).isoformat()
+    m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})$", s)
+    if m:
+        try:
+            return datetime(
+                int(m.group(1)), int(m.group(2)), int(m.group(3)), 23, 59, 59, tzinfo=_BEIJING
+            ).isoformat()
+        except ValueError:
+            return None
     return _parse_date(s)
 
 
@@ -364,7 +389,6 @@ def _filter_by_date(
     """Intersect known publication dates with an explicit requested range."""
     if not date_from and not date_to:
         return posts
-
     lo = _publication_datetime(date_from)
     hi = _publication_datetime(date_to)
     out: list[dict] = []
@@ -412,9 +436,7 @@ def _comment_parent_is_analysis_eligible(platform: str, post: dict) -> bool:
     post_id = str(post.get("post_id") or "").strip()
     if not post_id:
         return False
-    status = BaseCollector._canon_status_with_source(
-        post.get("collection_status")
-    )[0]
+    status = BaseCollector._canon_status_with_source(post.get("collection_status"))[0]
     if status not in {"SUCCESS", "PARTIAL"}:
         return False
     return not any(
@@ -438,12 +460,8 @@ def _canonicalize_post_urls(platform: str, posts: list[dict]) -> None:
     """Canonicalize item evidence and disclosed profile-card source anchors."""
     for post in posts:
         post_id = str(post.get("post_id") or "").strip()
-        post["post_url"] = canonical_item_url(
-            platform, post.get("post_url"), post_id
-        )
-        item_source_url = canonical_item_url(
-            platform, post.get("source_url"), post_id
-        )
+        post["post_url"] = canonical_item_url(platform, post.get("post_url"), post_id)
+        item_source_url = canonical_item_url(platform, post.get("source_url"), post_id)
         metrics = post.get("platform_metrics")
         profile_card_anchor = (
             isinstance(metrics, dict)
@@ -458,7 +476,7 @@ def _canonicalize_post_urls(platform: str, posts: list[dict]) -> None:
 
 
 def _normalize_comment_record(
-    value,
+    value: Any,
     parent_post_id: str,
     parent_post_url: str,
     occurred_at: str,
@@ -474,10 +492,7 @@ def _normalize_comment_record(
         if supplied is not None and supplied != parent_post_url:
             return None
     comment_id = value.get("comment_id")
-    if (
-        isinstance(comment_id, bool)
-        or not isinstance(comment_id, (str, int))
-    ):
+    if isinstance(comment_id, bool) or not isinstance(comment_id, (str, int)):
         return None
     comment_id = str(comment_id).strip()
     if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", comment_id) is None:
@@ -508,9 +523,7 @@ def _normalize_comment_record(
         if parsed.tzinfo is None:
             return None
     likes = value.get("likes")
-    if likes is not None and (
-        isinstance(likes, bool) or not isinstance(likes, int) or likes < 0
-    ):
+    if likes is not None and (type(likes) is not int or likes < 0):
         return None
     return {
         "comment_id": comment_id,
@@ -541,17 +554,11 @@ def _repository_root() -> str:
 
 
 def _repository_root_cookie_root() -> str | None:
-    """Return the workspace root used as the default Cookie persistence path.
-
-    Returns None when the ``workspace/`` directory cannot be created in the
-    repository root (e.g. read-only deployment), in which case Cookie
-    persistence and auto-load are silently disabled.
-    """
+    """Return the workspace root used as the default Cookie persistence path."""
     try:
-        container = ensure_container(os.path.join(_repository_root(), "workspace"))
+        return ensure_container(os.path.join(_repository_root(), "workspace"))
     except WorkspaceError:
         return None
-    return container
 
 
 def _track_reservation(
@@ -583,8 +590,7 @@ def _preflight_explicit_workspace(path: str, *, resume: bool) -> None:
 
 def _reject_lexical_workspace_overlap(first: str, second: str) -> None:
     """Reject equal or nested create-only targets before either exists."""
-    left = os.path.abspath(first)
-    right = os.path.abspath(second)
+    left, right = os.path.abspath(first), os.path.abspath(second)
     try:
         common = os.path.commonpath((left, right))
     except ValueError:
@@ -599,12 +605,7 @@ def _prepare_explicit_workspace(
     resume: bool = False,
     expected_identities=None,
 ) -> _WorkspaceReservation:
-    """Atomically acquire a new final-name workspace.
-
-    Resume sources use :class:`VerifiedWorkspaceReader` and are never returned
-    as a writable reservation. The legacy parameters remain only to give
-    callers a stable, fail-closed error during the CLI transition.
-    """
+    """Atomically acquire a new final-name workspace."""
     if resume or expected_identities is not None:
         raise WorkspaceVerificationError("resume workspace is read-only")
     preflight_backend()
@@ -631,8 +632,7 @@ def _reserve_unique_workspace(parent: str, base_name: str) -> _WorkspaceReservat
 
 
 def _reserve_default_workspace(base_name: str) -> _WorkspaceReservation:
-    repository_root = _repository_root()
-    workspace = ensure_container(os.path.join(repository_root, "workspace"))
+    workspace = ensure_container(os.path.join(_repository_root(), "workspace"))
     return _reserve_unique_workspace(workspace, base_name)
 
 
@@ -683,9 +683,7 @@ def _enrich_douyin_details(
     """Fill only missing public fields; isolate and sanitize item failures."""
     unavailable_count = 0
     protection_reason = (
-        blocked_reason
-        if blocked_reason in _TASK_PROTECTION_REASONS
-        else None
+        blocked_reason if blocked_reason in _TASK_PROTECTION_REASONS else None
     )
     for post in posts:
         initial_status = post.get("collection_status")
@@ -693,9 +691,7 @@ def _enrich_douyin_details(
             continue
         trusted_missing: tuple[str, ...] = ()
         trusted_duration_not_applicable = False
-        take_provenance = getattr(
-            adapter, "_take_trusted_detail_provenance", None
-        )
+        take_provenance = getattr(adapter, "_take_trusted_detail_provenance", None)
         if callable(take_provenance):
             try:
                 candidate = take_provenance(post)
@@ -707,9 +703,7 @@ def _enrich_douyin_details(
                 and isinstance(candidate[0], (list, tuple))
             ):
                 trusted_missing = tuple(
-                    field
-                    for field in candidate[0]
-                    if field in P0_DETAIL_FIELDS
+                    field for field in candidate[0] if field in P0_DETAIL_FIELDS
                 )
                 trusted_duration_not_applicable = candidate[1] is True
         trusted_detail_only_partial = bool(trusted_missing)
@@ -727,33 +721,24 @@ def _enrich_douyin_details(
             post["collection_status"] = "PARTIAL"
         if not missing:
             _set_detail_status(post, "NOT_NEEDED")
-            if (
-                can_upgrade
-                and not reasons
-                and post.get("collection_status") == "PARTIAL"
-            ):
+            if can_upgrade and not reasons and post.get("collection_status") == "PARTIAL":
                 post["collection_status"] = "SUCCESS"
             continue
         if protection_reason is not None:
             unavailable_count += 1
-            _set_detail_protection(
-                post,
-                attempted=False,
-                stop_reason=protection_reason,
-            )
+            _set_detail_protection(post, attempted=False, stop_reason=protection_reason)
             continue
         item_url = _douyin_item_url(post)
         if item_url is None:
             unavailable_count += 1
             _set_detail_status(post, "UNAVAILABLE")
-            error_log.append({
-                "url": None,
-                "stage": "collect_post_detail",
-                "error_code": "POST_UNAVAILABLE",
-                "message": "作品详情补充跳过：缺少可验证的单条作品 URL",
-                "occurred_at": occurred_at,
-                "retryable": False,
-            })
+            _append_error_entry(
+                error_log,
+                "collect_post_detail",
+                "POST_UNAVAILABLE",
+                message="作品详情补充跳过：缺少可验证的单条作品 URL",
+                occurred_at=occurred_at,
+            )
             continue
         try:
             detail = adapter.collect_post_detail(item_url)
@@ -766,38 +751,28 @@ def _enrich_douyin_details(
             reason = _stop_reason_from_exc(error)
             if reason in _TASK_PROTECTION_REASONS:
                 protection_reason = reason
-                _set_detail_protection(
-                    post,
-                    attempted=True,
-                    stop_reason=reason,
+                _set_detail_protection(post, attempted=True, stop_reason=reason)
+                _append_error_entry(
+                    error_log,
+                    "collect_post_detail",
+                    reason,
+                    url=item_url,
+                    occurred_at=occurred_at,
                 )
-                error_log.append({
-                    "url": item_url,
-                    "stage": "collect_post_detail",
-                    "error_code": reason,
-                    "message": _ERROR_STAGE_MESSAGES["collect_post_detail"],
-                    "occurred_at": occurred_at,
-                    "retryable": False,
-                })
                 continue
             _set_detail_status(post, "UNAVAILABLE")
-            error_log.append({
-                "url": item_url,
-                "stage": "collect_post_detail",
-                "error_code": "POST_UNAVAILABLE",
-                "message": "作品详情补充不可用",
-                "occurred_at": occurred_at,
-                "retryable": False,
-            })
+            _append_error_entry(
+                error_log,
+                "collect_post_detail",
+                "POST_UNAVAILABLE",
+                url=item_url,
+                occurred_at=occurred_at,
+            )
             continue
         resolved: set[str] = set()
         for field in missing:
             value = detail.get(field)
-            if detail_value_is_observed(
-                field,
-                value,
-                content_type=post.get("content_type"),
-            ):
+            if detail_value_is_observed(field, value, content_type=post.get("content_type")):
                 post[field] = value
                 resolved.add(field)
         remaining = [field for field in missing if field not in resolved]
@@ -806,19 +781,17 @@ def _enrich_douyin_details(
             post["collection_status"] = "PARTIAL"
             set_detail_contract(post, remaining, reasons)
             _set_detail_status(post, "UNAVAILABLE")
-            error_log.append({
-                "url": item_url,
-                "stage": "collect_post_detail",
-                "error_code": "POST_UNAVAILABLE",
-                "message": "作品详情补充不完整",
-                "occurred_at": occurred_at,
-                "retryable": False,
-            })
+            _append_error_entry(
+                error_log,
+                "collect_post_detail",
+                "POST_UNAVAILABLE",
+                url=item_url,
+                message="作品详情补充不完整",
+                occurred_at=occurred_at,
+            )
             continue
 
-        remaining_reasons = [
-            reason for reason in reasons if reason != MISSING_P0_DETAIL
-        ]
+        remaining_reasons = [r for r in reasons if r != MISSING_P0_DETAIL]
         set_detail_contract(post, [], remaining_reasons)
         _set_detail_status(post, "SUCCESS")
         if (
@@ -853,9 +826,7 @@ def _collect_and_persist_comments(
     failed_parents: set[str] = set()
     eligible_parents: dict[str, str] = {}
     ambiguous_parents: set[str] = set()
-    eligible_posts = (
-        [] if blocked_reason in _TASK_PROTECTION_REASONS else posts
-    )
+    eligible_posts = [] if blocked_reason in _TASK_PROTECTION_REASONS else posts
     first_wins_posts, _ = dedup_posts(eligible_posts)
     for post in first_wins_posts:
         platform = str(adapter.platform)
@@ -864,14 +835,9 @@ def _collect_and_persist_comments(
         parent = _valid_comment_parent(platform, post)
         if parent is None:
             outcome["failures"] += 1
-            error_log.append({
-                "url": None,
-                "stage": "collect_comments",
-                "error_code": "COMMENTS_UNAVAILABLE",
-                "message": "公开评论采样不可用",
-                "occurred_at": occurred_at,
-                "retryable": False,
-            })
+            _append_error_entry(
+                error_log, "collect_comments", "COMMENTS_UNAVAILABLE", occurred_at=occurred_at
+            )
             continue
         post_id, post_url = parent
         existing_url = eligible_parents.get(post_id)
@@ -883,14 +849,9 @@ def _collect_and_persist_comments(
     for post_id in ambiguous_parents:
         eligible_parents.pop(post_id, None)
         outcome["failures"] += 1
-        error_log.append({
-            "url": None,
-            "stage": "collect_comments",
-            "error_code": "COMMENTS_UNAVAILABLE",
-            "message": "公开评论采样不可用",
-            "occurred_at": occurred_at,
-            "retryable": False,
-        })
+        _append_error_entry(
+            error_log, "collect_comments", "COMMENTS_UNAVAILABLE", occurred_at=occurred_at
+        )
 
     for post_id, post_url in eligible_parents.items():
         outcome["attempted_posts"] += 1
@@ -904,51 +865,46 @@ def _collect_and_persist_comments(
             failed_parents.add(post_id)
             if reason in _TASK_PROTECTION_REASONS:
                 outcome["stop_reason"] = reason
-                error_log.append({
-                    "url": post_url or None,
-                    "stage": "collect_comments",
-                    "error_code": reason,
-                    "message": _ERROR_STAGE_MESSAGES["collect_comments"],
-                    "occurred_at": occurred_at,
-                    "retryable": False,
-                })
+                _append_error_entry(
+                    error_log,
+                    "collect_comments",
+                    reason,
+                    url=post_url or None,
+                    occurred_at=occurred_at,
+                )
                 break
-            error_log.append({
-                "url": post_url or None,
-                "stage": "collect_comments",
-                "error_code": "COMMENTS_UNAVAILABLE",
-                "message": "公开评论采样不可用",
-                "occurred_at": occurred_at,
-                "retryable": False,
-            })
+            _append_error_entry(
+                error_log,
+                "collect_comments",
+                "COMMENTS_UNAVAILABLE",
+                url=post_url or None,
+                occurred_at=occurred_at,
+            )
             continue
         if not returned:
             outcome["empty_results"] += 1
             continue
         malformed = False
         for comment in returned[:per_post_limit]:
-            record = _normalize_comment_record(
-                comment, post_id, post_url, occurred_at
-            )
+            record = _normalize_comment_record(comment, post_id, post_url, occurred_at)
             if record is None:
                 malformed = True
                 continue
             key = (post_id, record["comment_id"])
-            if key in seen:
-                continue
-            seen.add(key)
-            records.append(record)
+            if key not in seen:
+                seen.add(key)
+                records.append(record)
         if malformed:
             outcome["failures"] += 1
             failed_parents.add(post_id)
-            error_log.append({
-                "url": post_url,
-                "stage": "collect_comments",
-                "error_code": "COMMENTS_UNAVAILABLE",
-                "message": "公开评论响应包含无效记录",
-                "occurred_at": occurred_at,
-                "retryable": False,
-            })
+            _append_error_entry(
+                error_log,
+                "collect_comments",
+                "COMMENTS_UNAVAILABLE",
+                url=post_url,
+                message="公开评论响应包含无效记录",
+                occurred_at=occurred_at,
+            )
     if reservation is not None:
         reservation.verify_identity()
     if _write_comments_atomic(path, records, reservation=reservation):
@@ -957,14 +913,9 @@ def _collect_and_persist_comments(
         affected = {record["parent_post_id"] for record in records}
         outcome["failures"] += len(affected - failed_parents)
         outcome["comments_collected"] = 0
-        error_log.append({
-            "url": None,
-            "stage": "persist_comments",
-            "error_code": "COMMENTS_UNAVAILABLE",
-            "message": "评论产物写入失败",
-            "occurred_at": occurred_at,
-            "retryable": False,
-        })
+        _append_error_entry(
+            error_log, "persist_comments", "COMMENTS_UNAVAILABLE", occurred_at=occurred_at
+        )
     return outcome
 
 
@@ -977,11 +928,15 @@ def _resume_json_object(payload: bytes | None, label: str) -> dict:
     if payload is None:
         raise WorkspaceVerificationError(f"resume {label} is missing")
     try:
-        value = json.loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise WorkspaceVerificationError(
-            f"resume {label} is invalid"
-        ) from exc
+        value = _strict_resume_json(payload.decode("utf-8"))
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        MemoryError,
+        RecursionError,
+        ValueError,
+    ) as exc:
+        raise WorkspaceVerificationError(f"resume {label} is invalid") from exc
     if not isinstance(value, dict):
         raise WorkspaceVerificationError(f"resume {label} is invalid")
     return value
@@ -1005,30 +960,7 @@ def _validate_resume_identity(
             or canonical_profile_url(expected_platform, profile_url)
             != expected_profile_url
         ):
-            raise WorkspaceVerificationError(
-                "resume profile identity mismatch"
-            )
-
-
-def _reject_json_constant(value: str):
-    raise ValueError(f"non-standard numeric constant {value}")
-
-
-def _reject_duplicate_keys(pairs):
-    value = {}
-    for key, item in pairs:
-        if key in value:
-            raise ValueError("duplicate JSON key")
-        value[key] = item
-    return value
-
-
-def _strict_resume_json(text: str) -> object:
-    return json.loads(
-        text,
-        parse_constant=_reject_json_constant,
-        object_pairs_hook=_reject_duplicate_keys,
-    )
+            raise WorkspaceVerificationError("resume profile identity mismatch")
 
 
 def _parse_resume_posts(
@@ -1084,10 +1016,7 @@ def _parse_resume_posts(
             fieldnames = reader.fieldnames
             if (
                 not fieldnames
-                or any(
-                    not isinstance(field, str) or not field
-                    for field in fieldnames
-                )
+                or any(not isinstance(field, str) or not field for field in fieldnames)
                 or len(set(fieldnames)) != len(fieldnames)
             ):
                 raise ValueError("resume CSV header is invalid")
@@ -1107,12 +1036,8 @@ def _load_committed_resume(
     expected_platform: str,
     expected_profile_url: str,
 ) -> tuple[list[dict], str, str]:
-    with VerifiedWorkspaceReader.open(
-        ws, allowed_artifacts=_PUBLIC_ARTIFACTS
-    ) as reader:
-        manifested = {
-            item["path"] for item in reader.manifest.get("artifacts", [])
-        }
+    with VerifiedWorkspaceReader.open(ws, allowed_artifacts=_PUBLIC_ARTIFACTS) as reader:
+        manifested = {item["path"] for item in reader.manifest.get("artifacts", [])}
         task = reader.read("task.json")
         profile = reader.read("source/profile.json")
         _validate_resume_identity(
@@ -1171,7 +1096,6 @@ def _canonical_resume_identity(url: str) -> tuple[str, str]:
 
 def _latest_published_at(posts: list[dict]) -> str | None:
     """返回既有帖子中最新(published_at 最大)的 ISO 字符串;无法解析则 None。"""
-
     best, best_dt = None, None
     for p in posts:
         dt = _publication_datetime(p.get("published_at"))
@@ -1181,10 +1105,7 @@ def _latest_published_at(posts: list[dict]) -> str | None:
 
 
 def _merge_incremental(existing: list[dict], new: list[dict]) -> tuple[list[dict], int]:
-    """合并既有与新抓取的帖子,按 post_id/bvid 去重(新抓取覆盖旧)。
-
-    返回 (合并后列表, 新增条数)。无主键的帖子直接追加,不参与去重。
-    """
+    """合并既有与新抓取的帖子,按 post_id/bvid 去重(新抓取覆盖旧)。"""
     merged_map: dict[str, dict] = {}
     for p in existing:
         k = _post_key(p)
@@ -1199,163 +1120,28 @@ def _merge_incremental(existing: list[dict], new: list[dict]) -> tuple[list[dict
             continue
         if k not in merged_map:
             new_count += 1
-        merged_map[k] = p  # 新覆盖旧(指标可能更新)
+        merged_map[k] = p
     return list(merged_map.values()) + kept_no_key, new_count
 
 
 def _ensure_post_collection_status_contract(posts: list[dict]) -> None:
-    """Make directly persisted or resumed rows obey the status contract.
-
-    Normal collectors already pass rows through ``BaseCollector.normalize_post``.
-    This boundary guard also covers committed resume artifacts and third-party
-    adapters that return raw rows directly, without silently promoting an
-    absent or invalid status to success.
-    """
+    """Make directly persisted or resumed rows obey the status contract."""
     for post in posts:
         if not isinstance(post, dict):
             continue
-        status, derived_source = BaseCollector._canon_status_with_source(
-            post.get("collection_status")
+        status, status_source = BaseCollector.resolve_status_contract(
+            post.get("collection_status"), post.get("collection_status_source")
         )
-        supplied_source = post.get("collection_status_source")
-        if (
-            derived_source == "declared"
-            and (
-                supplied_source == "declared"
-                or (
-                    status == "PARTIAL"
-                    and supplied_source in {"inferred_missing", "inferred_invalid"}
-                )
-            )
-        ):
-            status_source = supplied_source
-        else:
-            status_source = derived_source
         post["collection_status"] = status
         post["collection_status_source"] = status_source
 
 
-def _sanitize_collection_coverage(value) -> dict:
+def _sanitize_collection_coverage(value: Any) -> dict[str, Any]:
     """Enforce the persisted coverage allowlist at the workspace boundary."""
-    if not isinstance(value, dict):
-        return {}
-    clean = {}
-    requested_all = value.get("requested_all") is True
-    terminal_observed = value.get("terminal_page_observed") is True
-    clean["requested_all"] = requested_all
-    clean["terminal_page_observed"] = terminal_observed
-    for key in (
-        "browser_fallback_requested",
-        "browser_fallback_launched",
-        "page_context_fallback_used",
-        "dynamic_terminal_page_observed",
-    ):
-        if type(value.get(key)) is bool:
-            clean[key] = value[key]
-    evidence_source = value.get("browser_evidence_source")
-    if evidence_source in {"none", "network", "dom", "network+dom"}:
-        clean["browser_evidence_source"] = evidence_source
-    restriction_source = value.get("restriction_source")
-    restriction_marker = value.get("restriction_marker")
-    if (
-        restriction_source == DOUYIN_BROWSER_VISIBLE_RESTRICTION_SOURCE
-        and restriction_marker
-        in DOUYIN_BROWSER_VISIBLE_RESTRICTION_MARKER_VALUES
-    ):
-        clean["restriction_source"] = restriction_source
-        clean["restriction_marker"] = restriction_marker
-    for key in (
-        "max_items",
-        "observed_page_count",
-        "observed_post_count",
-        "cursor_fingerprint_count",
-        "repeated_cursor_count",
-        "range_match_count",
-        "unknown_date_count",
-        "page_context_request_count",
-    ):
-        field_value = value.get(key)
-        if isinstance(field_value, int) and not isinstance(field_value, bool):
-            if key == "max_items":
-                if 1 <= field_value <= PUBLIC_ALL_HARD_MAX_ITEMS:
-                    clean[key] = field_value
-            else:
-                clean[key] = max(0, field_value)
-    regular_source = value.get("regular_source")
-    if regular_source in _BILIBILI_REGULAR_SOURCES:
-        clean["regular_source"] = regular_source
-    dynamic_status = value.get("dynamic_status")
-    if dynamic_status in _BILIBILI_DYNAMIC_STATUSES:
-        clean["dynamic_status"] = dynamic_status
-    for key in ("regular_observed_count", "dynamic_observed_count"):
-        field_value = value.get(key)
-        if (
-            isinstance(field_value, int)
-            and not isinstance(field_value, bool)
-            and field_value >= 0
-        ):
-            clean[key] = field_value
-    scroll_rounds = value.get("scroll_rounds")
-    if (
-        isinstance(scroll_rounds, int)
-        and not isinstance(scroll_rounds, bool)
-        and 0 <= scroll_rounds <= PUBLIC_ALL_HARD_MAX_SCROLLS
-    ):
-        clean["scroll_rounds"] = scroll_rounds
-    max_scrolls = value.get("max_scrolls")
-    if (
-        isinstance(max_scrolls, int)
-        and not isinstance(max_scrolls, bool)
-        and 1 <= max_scrolls <= PUBLIC_ALL_HARD_MAX_SCROLLS
-    ):
-        clean["max_scrolls"] = max_scrolls
-    max_seconds = value.get("max_seconds")
-    if (
-        isinstance(max_seconds, (int, float))
-        and not isinstance(max_seconds, bool)
-        and 0 < max_seconds <= PUBLIC_ALL_HARD_MAX_SECONDS
-    ):
-        clean["max_seconds"] = float(max_seconds)
-    stop_condition = value.get("stop_condition")
-    if isinstance(stop_condition, str) and stop_condition in {
-        "terminal_page",
-        "idle",
-        "timeout",
-        "repeated_cursor",
-        "max_items",
-        "max_scrolls",
-        "date_lower_bound",
-        "limit",
-    }:
-        clean["stop_condition"] = stop_condition
-    dynamic_stop_condition = value.get("dynamic_stop_condition")
-    if dynamic_stop_condition in {
-        "terminal_page",
-        "idle",
-        "repeated_cursor",
-        "max_items",
-        "date_lower_bound",
-    }:
-        clean["dynamic_stop_condition"] = dynamic_stop_condition
-    clean["is_exhaustive"] = bool(
-        value.get("is_exhaustive") is True
-        and requested_all
-        and terminal_observed
-        and stop_condition == "terminal_page"
-    )
-    range_filter_applied = value.get("range_filter_applied") is True
-    range_match_count = clean.get("range_match_count")
-    clean["range_filter_applied"] = range_filter_applied
-    clean["range_no_match"] = bool(
-        value.get("range_no_match") is True
-        and range_filter_applied
-        and clean.get("observed_post_count", 0) > 0
-        and range_match_count == 0
-    )
-    return clean
+    return sanitize_collection_coverage(value, include_bilibili=True)
 
 
-def _safe_public_url(value) -> str | None:
+def _safe_public_url(value: Any) -> str | None:
     """Return a credential/query/fragment-free public URL for output fields."""
     if not isinstance(value, str):
         return None
@@ -1375,15 +1161,11 @@ def _safe_public_url(value) -> str | None:
     return urllib.parse.urlunsplit(("https", hostname.lower(), parsed.path or "/", "", ""))
 
 
-def _safe_stop_reason(value) -> str:
-    return (
-        value
-        if isinstance(value, str) and value in _KNOWN_STOP_REASONS
-        else SR_INTERNAL
-    )
+def _safe_stop_reason(value: Any) -> str:
+    return value if isinstance(value, str) and value in _KNOWN_STOP_REASONS else SR_INTERNAL
 
 
-def _safe_timestamp(value) -> str | None:
+def _safe_timestamp(value: Any) -> str | None:
     if not isinstance(value, str) or len(value) > 64:
         return None
     try:
@@ -1393,27 +1175,7 @@ def _safe_timestamp(value) -> str | None:
     return value if parsed.tzinfo is not None else None
 
 
-def _safe_diagnostic_code(value) -> str | None:
-    if (
-        isinstance(value, str)
-        and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", value)
-    ):
-        return value
-    return None
-
-
-def _safe_platform_response_code(value) -> int | None:
-    """Keep a bounded numeric platform code without response text or headers."""
-    if (
-        isinstance(value, int)
-        and not isinstance(value, bool)
-        and -999_999 <= value <= 999_999
-    ):
-        return value
-    return None
-
-
-def _sanitize_report_error(value) -> dict:
+def _sanitize_report_error(value: Any) -> dict:
     """Map an internal/adaptor error to the report's fixed public vocabulary."""
     source = value if isinstance(value, dict) else {}
     stage = source.get("stage")
@@ -1422,7 +1184,7 @@ def _sanitize_report_error(value) -> dict:
     error_code = source.get("error_code")
     if not isinstance(error_code, str) or error_code not in _REPORT_ERROR_CODES:
         error_code = SR_INTERNAL
-    clean = {
+    clean: dict[str, Any] = {
         "stage": stage,
         "error_code": error_code,
         "url": _safe_public_url(source.get("url")),
@@ -1516,9 +1278,7 @@ def _write_collection_checkpoint(
     error_log: list[dict],
 ) -> str:
     """Create and seal one post-list checkpoint; never update an old one."""
-    posts_payload = b"".join(
-        _canonical_checkpoint_json(post) + b"\n" for post in posts
-    )
+    posts_payload = b"".join(_canonical_checkpoint_json(post) + b"\n" for post in posts)
     parameter_payload = _canonical_checkpoint_json(parameters)
     metadata = {
         "format": _CHECKPOINT_FORMAT,
@@ -1534,13 +1294,9 @@ def _write_collection_checkpoint(
             "count": len(posts),
         },
         "collected_at": _safe_timestamp(collected_at),
-        "stop_reason": (
-            _safe_stop_reason(stop_reason) if stop_reason is not None else None
-        ),
+        "stop_reason": _safe_stop_reason(stop_reason) if stop_reason is not None else None,
         "diagnostic_code": _safe_diagnostic_code(diagnostic_code),
-        "collection_coverage": _sanitize_collection_coverage(
-            collection_coverage
-        ),
+        "collection_coverage": _sanitize_collection_coverage(collection_coverage),
         "errors": [_sanitize_report_error(error) for error in error_log],
     }
     reservation = _track_reservation(
@@ -1618,16 +1374,13 @@ def _load_collection_checkpoint(
     posts_metadata = metadata.get("posts")
     if (
         not isinstance(posts_metadata, dict)
-        or set(posts_metadata)
-        != {"path", "digest_algorithm", "digest", "count"}
+        or set(posts_metadata) != {"path", "digest_algorithm", "digest", "count"}
         or posts_metadata.get("path") != "source/posts.jsonl"
         or posts_metadata.get("digest_algorithm") != "sha256"
         or not isinstance(posts_metadata.get("digest"), str)
-        or posts_metadata.get("digest")
-        != hashlib.sha256(posts_payload).hexdigest()
-        or not isinstance(posts_metadata.get("count"), int)
-        or isinstance(posts_metadata.get("count"), bool)
-        or posts_metadata.get("count") < 0
+        or posts_metadata.get("digest") != hashlib.sha256(posts_payload).hexdigest()
+        or type(posts_metadata.get("count")) is not int
+        or posts_metadata["count"] < 0
     ):
         raise WorkspaceVerificationError("checkpoint posts binding is invalid")
     posts = _parse_resume_posts(posts_payload, None)
@@ -1647,9 +1400,7 @@ def _load_collection_checkpoint(
         stop_reason = _safe_stop_reason(stop_reason)
     diagnostic_code = _safe_diagnostic_code(metadata.get("diagnostic_code"))
     errors = metadata.get("errors")
-    if not isinstance(errors, list) or any(
-        not isinstance(error, dict) for error in errors
-    ):
+    if not isinstance(errors, list) or any(not isinstance(e, dict) for e in errors):
         raise WorkspaceVerificationError("checkpoint errors are invalid")
     return {
         "posts": posts,
@@ -1661,6 +1412,18 @@ def _load_collection_checkpoint(
             metadata.get("collection_coverage")
         ),
         "error_log": [_sanitize_report_error(error) for error in errors],
+    }
+
+
+def _source_digest_ref(
+    source_format: str | None, source_digest: str | None
+) -> dict[str, str] | None:
+    if source_format is None or source_digest is None:
+        return None
+    return {
+        "format": source_format,
+        "digest_algorithm": "sha256",
+        "digest": source_digest,
     }
 
 
@@ -1712,33 +1475,15 @@ def _write_task_json(
             _safe_stop_reason(stop_reason) if stop_reason is not None else None
         ),
         "diagnostic_code": _safe_diagnostic_code(diagnostic_code),
-        "platform_response_code": _safe_platform_response_code(
-            platform_response_code
-        ),
+        "platform_response_code": _safe_platform_response_code(platform_response_code),
         "collected_count": collected_count,
         "collected_at": _safe_timestamp(collected_at),
         "incremental": incremental,
         "existing_count": existing_count,
         "new_count": new_count,
-        "resume_source": (
-            {
-                "format": resume_source_format,
-                "digest_algorithm": "sha256",
-                "digest": resume_source_digest,
-            }
-            if resume_source_format is not None
-            and resume_source_digest is not None
-            else None
-        ),
-        "checkpoint_source": (
-            {
-                "format": checkpoint_source_format,
-                "digest_algorithm": "sha256",
-                "digest": checkpoint_source_digest,
-            }
-            if checkpoint_source_format is not None
-            and checkpoint_source_digest is not None
-            else None
+        "resume_source": _source_digest_ref(resume_source_format, resume_source_digest),
+        "checkpoint_source": _source_digest_ref(
+            checkpoint_source_format, checkpoint_source_digest
         ),
         "collection_coverage": _sanitize_collection_coverage(collection_coverage),
         "comment_collection": comment_collection or {},
@@ -1747,12 +1492,7 @@ def _write_task_json(
         "duration_ms": execution_timing["duration_ms"],
         "phase_durations_ms": execution_timing["phase_durations_ms"],
     }
-    handle = (
-        reservation.open_text("task.json")
-        if reservation is not None
-        else open(os.path.join(ws, "task.json"), "w", encoding="utf-8")
-    )
-    with handle as f:
+    with _open_output_text(reservation, "task.json", os.path.join(ws, "task.json")) as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
 
@@ -1784,12 +1524,8 @@ def _write_report(
         ),
         None,
     )
-    success_count = sum(
-        1 for post in posts if post.get("collection_status") == "SUCCESS"
-    )
-    partial_count = sum(
-        1 for post in posts if post.get("collection_status") == "PARTIAL"
-    )
+    success_count = sum(1 for post in posts if post.get("collection_status") == "SUCCESS")
+    partial_count = sum(1 for post in posts if post.get("collection_status") == "PARTIAL")
     unavailable_count = sum(
         1
         for post in posts
@@ -1802,8 +1538,7 @@ def _write_report(
         f"- 账号: {_safe_public_url(url)}",
         f"- 采集时间: {datetime.now(_BEIJING).isoformat()}",
         f"- 任务状态 task_status: {task_status}",
-        "- 停止原因 stop_reason: "
-        f"{_safe_stop_reason(stop_reason) if stop_reason else 'null'}",
+        f"- 停止原因 stop_reason: {safe_stop_reason if safe_stop_reason else 'null'}",
         f"- 资料 field_visibility 可见字段数: {_vis_count(profile)}",
         f"- 内容条数: {len(posts)}",
         f"- 成功采集内容数: {success_count}",
@@ -1814,20 +1549,15 @@ def _write_report(
     ]
     if incremental:
         lines.append(f"- 增量续采: 是(既有 {existing_count} 条 + 新增 {new_count} 条)")
-    lines.append("")
-    lines.append("## 覆盖与完备性")
-    lines.append("")
+    lines.extend(["", "## 覆盖与完备性", ""])
     coverage = _sanitize_collection_coverage(collection_coverage)
     if coverage:
         for key, value in coverage.items():
-            rendered = json.dumps(value, ensure_ascii=False)
-            lines.append(f"- {key}: {rendered}")
+            lines.append(f"- {key}: {json.dumps(value, ensure_ascii=False)}")
     else:
         lines.append("- collection_coverage: {}")
     if comment_collection:
-        lines.append("")
-        lines.append("## 评论采集")
-        lines.append("")
+        lines.extend(["", "## 评论采集", ""])
         for key, value in comment_collection.items():
             lines.append(f"- {key}: {value}")
     lines.append("")
@@ -1836,9 +1566,7 @@ def _write_report(
             visible = sum(1 for p in posts if p.get(fld) is not None)
             lines.append(f"- 指标 {fld}: {visible}/{len(posts)} 可见")
     if safe_errors:
-        lines.append("")
-        lines.append("## 错误日志")
-        lines.append("")
+        lines.extend(["", "## 错误日志", ""])
         for e in safe_errors:
             diagnostic_code = e.get("diagnostic_code")
             diagnostic = (
@@ -1859,14 +1587,9 @@ def _write_report(
                 f"url={e.get('url')} message={e.get('message')} occurred_at={e.get('occurred_at')}"
                 f"{diagnostic}{platform_diagnostic}"
             )
-    handle = (
-        reservation.open_text("collection-report.md")
-        if reservation is not None
-        else open(
-            os.path.join(ws, "collection-report.md"), "w", encoding="utf-8"
-        )
-    )
-    with handle as f:
+    with _open_output_text(
+        reservation, "collection-report.md", os.path.join(ws, "collection-report.md")
+    ) as f:
         f.write("\n".join(lines) + "\n")
 
 
@@ -1882,12 +1605,7 @@ def _guard_workspace_reservations(function):
         except WorkspaceCommitIndeterminate:
             print(_INDETERMINATE_MESSAGE, file=sys.stderr)
             return _INDETERMINATE_EXIT_CODE
-        except (
-            WorkspaceCapabilityError,
-            WorkspaceExistsError,
-            WorkspaceIdentityError,
-            WorkspaceVerificationError,
-        ):
+        except _WORKSPACE_IDENTITY_EXCEPTIONS:
             print("[FAILED] 输出目录不安全、已占用或身份已改变", file=sys.stderr)
             return 2
         except WorkspaceError:
@@ -1902,6 +1620,230 @@ def _guard_workspace_reservations(function):
             _ACTIVE_RESERVATIONS.reset(token)
 
     return guarded
+
+
+def _validate_mode_combinations(
+    *,
+    resume: bool,
+    out_dir: str | None,
+    resume_out: str | None,
+    since: str | None,
+    checkpoint_out: str | None,
+    resume_checkpoint: str | None,
+    check_resume_requires_out: bool = True,
+) -> str | None:
+    if check_resume_requires_out and resume and not out_dir:
+        return "增量续采(--resume)必须配合 --out 指定既有任务目录"
+    if resume_out is not None and not resume:
+        return "--resume-out 必须与 --resume 联用"
+    if (
+        resume
+        and out_dir is not None
+        and resume_out is not None
+        and os.path.abspath(str(out_dir)) == os.path.abspath(resume_out)
+    ):
+        return "--resume-out 必须不同于只读的 --out"
+    if since is not None and not resume:
+        return "--since 必须与 --resume 联用"
+    if checkpoint_out is not None and resume_checkpoint is not None:
+        return "--checkpoint-out 与 --resume-checkpoint 不能联用"
+    if (checkpoint_out is not None or resume_checkpoint is not None) and not out_dir:
+        return "checkpoint 模式必须显式指定新的 --out"
+    if (checkpoint_out is not None or resume_checkpoint is not None) and (
+        resume or resume_out is not None or since is not None
+    ):
+        return "checkpoint 恢复不能与增量 --resume 混用"
+    return None
+
+
+def _preflight_run_workspaces(
+    out_dir: str | None,
+    *,
+    resume: bool,
+    resume_out: str | None,
+    checkpoint_out: str | None,
+    resume_checkpoint: str | None,
+) -> bool:
+    checks = []
+    if out_dir:
+        checks.append((
+            lambda: _preflight_explicit_workspace(out_dir, resume=resume),
+            "[FAILED] 输出目录不安全或已包含其他任务数据",
+        ))
+    if resume_out is not None:
+        checks.append((
+            lambda: (
+                _preflight_explicit_workspace(resume_out, resume=False),
+                reject_workspace_overlap(str(out_dir), resume_out),
+            ),
+            "[FAILED] 续采输出目录不安全或已被占用",
+        ))
+    if checkpoint_out is not None:
+        checks.append((
+            lambda: (
+                _preflight_explicit_workspace(checkpoint_out, resume=False),
+                _reject_lexical_workspace_overlap(str(out_dir), checkpoint_out),
+            ),
+            "[FAILED] checkpoint 输出目录不安全或已被占用",
+        ))
+    if resume_checkpoint is not None:
+        checks.append((
+            lambda: (
+                _preflight_explicit_workspace(resume_checkpoint, resume=True),
+                reject_workspace_overlap(resume_checkpoint, str(out_dir)),
+            ),
+            "[FAILED] checkpoint 来源或输出目录不安全",
+        ))
+    for check_fn, err_msg in checks:
+        try:
+            check_fn()
+        except WorkspaceContractError:
+            print(err_msg, file=sys.stderr)
+            return False
+    return True
+
+
+def _load_platform_cookies(
+    *,
+    bilibili_cookie_file: str | None,
+    douyin_cookie_file: str | None,
+    weibo_cookie_file: str | None,
+    xiaohongshu_cookie_file: str | None,
+    cookie_workspace_root: str | None,
+) -> tuple[dict[str, tuple[dict[str, Any], ...]], set[str], str | None] | None:
+    from collectors.cookie_loader import (
+        cached_cookie_record_exists,
+        load_cached_cookie_records,
+        load_cookie_records,
+    )
+
+    cookie_files = {
+        "bilibili": (bilibili_cookie_file, "B站"),
+        "douyin": (douyin_cookie_file, "抖音"),
+        "weibo": (weibo_cookie_file, "微博"),
+        "xiaohongshu": (xiaohongshu_cookie_file, "小红书"),
+    }
+    loaded: dict[str, tuple[dict[str, Any], ...]] = {}
+    explicit: set[str] = set()
+    for platform, (cookie_file, platform_label) in cookie_files.items():
+        if cookie_file is None:
+            loaded[platform] = ()
+            continue
+        try:
+            loaded[platform] = load_cookie_records(cookie_file, platform)
+            explicit.add(platform)
+        except Exception:
+            print(f"[FAILED] {platform_label} Cookie 文件无效或无法安全读取", file=sys.stderr)
+            return None
+
+    cache_root = cookie_workspace_root or _repository_root_cookie_root()
+    if cache_root is not None:
+        for platform, records in loaded.items():
+            if records:
+                continue
+            cache_path = os.path.join(cache_root, f"{platform}-cookies.json")
+            if not cached_cookie_record_exists(cache_root, platform):
+                continue
+            cached = load_cached_cookie_records(cache_root, platform)
+            if cached:
+                loaded[platform] = cached
+                print(f"[echo] {platform} Cookie 已从 {cache_path} 自动加载", file=sys.stderr)
+            else:
+                print(
+                    f"[warn] {platform} Cookie 缓存文件 {cache_path} 已存在但无法安全解析,"
+                    "本次任务忽略。需要时删除该文件并重新提供。",
+                    file=sys.stderr,
+                )
+    return loaded, explicit, cache_root
+
+
+def _persist_explicit_cookies(
+    cache_root: str | None,
+    explicit_cookie_provided: set[str],
+    loaded_cookie_records: dict[str, tuple[dict[str, Any], ...]],
+) -> bool:
+    from collectors.cookie_loader import save_cookie_records
+
+    if cache_root is None:
+        print("[FAILED] Cookie 缓存目录不可用", file=sys.stderr)
+        return False
+    for cookie_platform in sorted(explicit_cookie_provided):
+        target = os.path.join(cache_root, f"{cookie_platform}-cookies.json")
+        try:
+            save_cookie_records(
+                loaded_cookie_records[cookie_platform], target, cookie_platform
+            )
+        except Exception:
+            print(f"[FAILED] {cookie_platform} Cookie 无法安全持久化", file=sys.stderr)
+            return False
+        print(f"[OK] {cookie_platform} Cookie 已持久化到 {target}", file=sys.stderr)
+    return True
+
+
+def _format_unsupported_adapter_error(adapters: list[BaseCollector]) -> str:
+    loaded = sorted(
+        (a.platform for a in adapters),
+        key=lambda p: {"bilibili": 0, "douyin": 1, "weibo": 2, "xiaohongshu": 3}.get(p, 9),
+    )
+    url_examples = {
+        "bilibili": "https://space.bilibili.com/<uid>",
+        "douyin": "https://www.douyin.com/user/<sec_uid>",
+        "weibo": "https://weibo.com/u/<uid>",
+        "xiaohongshu": "https://www.xiaohongshu.com/user/profile/<user_id>",
+    }
+    if loaded:
+        examples = " ; ".join(f"{p}={url_examples.get(p, '?')}" for p in loaded)
+        return f"[FAILED] 无支持的适配器 (stop_reason={SR_UNSUPPORTED}); 已加载平台: {examples}"
+    return f"[FAILED] 无支持的适配器 (stop_reason={SR_UNSUPPORTED})"
+
+
+def _latest_matching_error_field(
+    error_log: list[dict],
+    sanitizer,
+    field_name: str,
+    *,
+    match_stop_reason: bool = False,
+    stop_reason: str | None = None,
+):
+    for error in reversed(error_log):
+        if match_stop_reason and stop_reason is not None and error.get("error_code") != stop_reason:
+            continue
+        code = sanitizer(error.get(field_name))
+        if code is not None:
+            return code
+    return None
+
+
+def _resolve_final_task_status(
+    *,
+    stop_reason: str | None,
+    posts: list[dict],
+    profile: dict,
+    collect_all: bool,
+    date_range: tuple[str | None, str | None] | None,
+    collection_coverage: dict,
+    detail_unavailable_count: int,
+    content_issue_count: int,
+) -> tuple[str, str | None]:
+    exhaustive_range_no_match = bool(
+        collect_all
+        and date_range is not None
+        and collection_coverage.get("is_exhaustive") is True
+        and collection_coverage.get("range_filter_applied") is True
+        and collection_coverage.get("range_no_match") is True
+        and collection_coverage.get("observed_post_count", 0) > 0
+        and collection_coverage.get("range_match_count") == 0
+        and not posts
+    )
+    if stop_reason is None:
+        task_status = "COMPLETED" if posts or exhaustive_range_no_match else "FAILED"
+        if task_status == "COMPLETED" and (detail_unavailable_count or content_issue_count):
+            task_status = "PARTIAL"
+        if not posts and not profile:
+            return "FAILED", SR_NO_PUBLIC_CONTENT
+        return task_status, None
+    task_status = "PARTIAL" if posts or _vis_count(profile) > 0 else "FAILED"
+    return task_status, stop_reason
 
 
 @_guard_workspace_reservations
@@ -1943,32 +1885,17 @@ def run(
     except (ValueError, OSError):
         print("[FAILED] B站短链未解析到受支持的公开账号主页", file=sys.stderr)
         return 2
-    if resume and not out_dir:
-        print("[FAILED] 增量续采(--resume)必须配合 --out 指定既有任务目录", file=sys.stderr)
-        return 2
-    if resume_out is not None and not resume:
-        print("[FAILED] --resume-out 必须与 --resume 联用", file=sys.stderr)
-        return 2
-    if (
-        resume
-        and resume_out is not None
-        and os.path.abspath(str(out_dir)) == os.path.abspath(resume_out)
-    ):
-        print("[FAILED] --resume-out 必须不同于只读的 --out", file=sys.stderr)
-        return 2
-    if since is not None and not resume:
-        print("[FAILED] --since 必须与 --resume 联用", file=sys.stderr)
-        return 2
-    if checkpoint_out is not None and resume_checkpoint is not None:
-        print("[FAILED] --checkpoint-out 与 --resume-checkpoint 不能联用", file=sys.stderr)
-        return 2
-    if (checkpoint_out is not None or resume_checkpoint is not None) and not out_dir:
-        print("[FAILED] checkpoint 模式必须显式指定新的 --out", file=sys.stderr)
-        return 2
-    if (checkpoint_out is not None or resume_checkpoint is not None) and (
-        resume or resume_out is not None or since is not None
-    ):
-        print("[FAILED] checkpoint 恢复不能与增量 --resume 混用", file=sys.stderr)
+
+    mode_error = _validate_mode_combinations(
+        resume=resume,
+        out_dir=out_dir,
+        resume_out=resume_out,
+        since=since,
+        checkpoint_out=checkpoint_out,
+        resume_checkpoint=resume_checkpoint,
+    )
+    if mode_error is not None:
+        print(f"[FAILED] {mode_error}", file=sys.stderr)
         return 2
 
     budget_was_supplied = any(
@@ -1978,17 +1905,10 @@ def run(
         if collect_all:
             if validate_public_limit(limit) != PUBLIC_LIMIT_DEFAULT:
                 raise ValueError("--all cannot be combined with a non-default limit")
-            max_items = (
-                PUBLIC_ALL_DEFAULT_MAX_ITEMS if max_items is None else max_items
-            )
-            max_seconds = (
-                PUBLIC_ALL_DEFAULT_MAX_SECONDS if max_seconds is None else max_seconds
-            )
-            max_scrolls = (
-                PUBLIC_ALL_DEFAULT_MAX_SCROLLS if max_scrolls is None else max_scrolls
-            )
             max_items, max_seconds, max_scrolls = validate_public_all_budgets(
-                max_items, max_seconds, max_scrolls
+                PUBLIC_ALL_DEFAULT_MAX_ITEMS if max_items is None else max_items,
+                PUBLIC_ALL_DEFAULT_MAX_SECONDS if max_seconds is None else max_seconds,
+                PUBLIC_ALL_DEFAULT_MAX_SCROLLS if max_scrolls is None else max_scrolls,
             )
         else:
             limit = validate_public_limit(limit)
@@ -1999,46 +1919,27 @@ def run(
         return 2
     requested_count = max_items if collect_all else limit
 
-    if out_dir:
-        try:
-            _preflight_explicit_workspace(out_dir, resume=resume)
-        except WorkspaceContractError:
-            print("[FAILED] 输出目录不安全或已包含其他任务数据", file=sys.stderr)
-            return 2
-    if resume_out is not None:
-        try:
-            _preflight_explicit_workspace(resume_out, resume=False)
-            reject_workspace_overlap(str(out_dir), resume_out)
-        except WorkspaceContractError:
-            print("[FAILED] 续采输出目录不安全或已被占用", file=sys.stderr)
-            return 2
-    if checkpoint_out is not None:
-        try:
-            _preflight_explicit_workspace(checkpoint_out, resume=False)
-            _reject_lexical_workspace_overlap(str(out_dir), checkpoint_out)
-        except WorkspaceContractError:
-            print("[FAILED] checkpoint 输出目录不安全或已被占用", file=sys.stderr)
-            return 2
-    if resume_checkpoint is not None:
-        try:
-            _preflight_explicit_workspace(resume_checkpoint, resume=True)
-            reject_workspace_overlap(resume_checkpoint, str(out_dir))
-        except WorkspaceContractError:
-            print("[FAILED] checkpoint 来源或输出目录不安全", file=sys.stderr)
-            return 2
+    if not _preflight_run_workspaces(
+        out_dir,
+        resume=resume,
+        resume_out=resume_out,
+        checkpoint_out=checkpoint_out,
+        resume_checkpoint=resume_checkpoint,
+    ):
+        return 2
 
     user_from = _parse_date(date_from)
     user_to = _default_date_to(date_to)
     explicit_since = _default_date_to(since) if since is not None else None
-    if date_from is not None and user_from is None:
-        print("[FAILED] --date-from 无法解析", file=sys.stderr)
-        return 2
-    if date_to is not None and user_to is None:
-        print("[FAILED] --date-to 无法解析", file=sys.stderr)
-        return 2
-    if since is not None and explicit_since is None:
-        print("[FAILED] --since 无法解析", file=sys.stderr)
-        return 2
+    for raw_arg, parsed_val, flag_label in (
+        (date_from, user_from, "--date-from"),
+        (date_to, user_to, "--date-to"),
+        (since, explicit_since, "--since"),
+    ):
+        if raw_arg is not None and parsed_val is None:
+            print(f"[FAILED] {flag_label} 无法解析", file=sys.stderr)
+            return 2
+
     existing_posts: list[dict] = []
     resume_source_format: str | None = None
     resume_source_digest: str | None = None
@@ -2068,10 +1969,9 @@ def run(
             since_iso = explicit_since if since is not None else _parse_date(latest)
             if since_iso and (user_from is None or since_iso > user_from):
                 user_from = since_iso
-    if user_from and user_to:
-        if datetime.fromisoformat(user_from) > datetime.fromisoformat(user_to):
-            print("[FAILED] --date-from 不能晚于 --date-to", file=sys.stderr)
-            return 2
+    if user_from and user_to and datetime.fromisoformat(user_from) > datetime.fromisoformat(user_to):
+        print("[FAILED] --date-from 不能晚于 --date-to", file=sys.stderr)
+        return 2
 
     checkpoint_parameters = _checkpoint_parameters(
         requested_limit=requested_count,
@@ -2093,9 +1993,7 @@ def run(
     checkpoint_source_digest: str | None = None
     if resume_checkpoint is not None:
         try:
-            checkpoint_platform, checkpoint_profile_url = (
-                _canonical_resume_identity(url)
-            )
+            checkpoint_platform, checkpoint_profile_url = _canonical_resume_identity(url)
             checkpoint_state = _load_collection_checkpoint(
                 resume_checkpoint,
                 expected_platform=checkpoint_platform,
@@ -2108,77 +2006,26 @@ def run(
             print("[FAILED] checkpoint 无法安全核验", file=sys.stderr)
             return 2
 
-    from collectors.cookie_loader import (
-        load_cookie_records,
-        load_cached_cookie_records,
-        save_cookie_records,
-        cached_cookie_record_exists,
+    cookie_bundle = _load_platform_cookies(
+        bilibili_cookie_file=bilibili_cookie_file,
+        douyin_cookie_file=douyin_cookie_file,
+        weibo_cookie_file=weibo_cookie_file,
+        xiaohongshu_cookie_file=xiaohongshu_cookie_file,
+        cookie_workspace_root=cookie_workspace_root,
     )
-
-    cookie_files = {
-        "bilibili": (bilibili_cookie_file, "B站"),
-        "douyin": (douyin_cookie_file, "抖音"),
-        "weibo": (weibo_cookie_file, "微博"),
-        "xiaohongshu": (xiaohongshu_cookie_file, "小红书"),
-    }
-    loaded_cookie_records: dict[str, tuple[dict[str, Any], ...]] = {}
-    explicit_cookie_provided: set[str] = set()
-    for platform, (cookie_file, platform_label) in cookie_files.items():
-        if cookie_file is None:
-            loaded_cookie_records[platform] = ()
-            continue
-        try:
-            loaded_cookie_records[platform] = load_cookie_records(
-                cookie_file, platform
-            )
-            explicit_cookie_provided.add(platform)
-        except Exception:
-            print(
-                f"[FAILED] {platform_label} Cookie 文件无效或无法安全读取",
-                file=sys.stderr,
-            )
-            return 2
-    cache_root = cookie_workspace_root or _repository_root_cookie_root()
-    if cache_root is not None:
-        for platform, records in loaded_cookie_records.items():
-            if records:
-                continue
-            cache_path = os.path.join(cache_root, f"{platform}-cookies.json")
-            if not cached_cookie_record_exists(cache_root, platform):
-                continue
-            cached = load_cached_cookie_records(cache_root, platform)
-            if cached:
-                loaded_cookie_records[platform] = cached
-                print(
-                    f"[echo] {platform} Cookie 已从 {cache_path} 自动加载",
-                    file=sys.stderr,
-                )
-            else:
-                print(
-                    f"[warn] {platform} Cookie 缓存文件 {cache_path} 已存在但无法安全解析,"
-                    f"本次任务忽略。需要时删除该文件并重新提供。",
-                    file=sys.stderr,
-                )
-    bilibili_cookie_records = loaded_cookie_records["bilibili"]
-    douyin_cookie_records = loaded_cookie_records["douyin"]
-    weibo_cookie_records = loaded_cookie_records["weibo"]
-    xiaohongshu_cookie_records = loaded_cookie_records["xiaohongshu"]
+    if cookie_bundle is None:
+        return 2
+    loaded_cookie_records, explicit_cookie_provided, cache_root = cookie_bundle
 
     env_value = os.environ.get("SOCIAL_BROWSER_FALLBACK")
     if env_value is not None and env_value not in {"0", "1"}:
-        print(
-            "[FAILED] SOCIAL_BROWSER_FALLBACK 只接受 0 或 1",
-            file=sys.stderr,
-        )
+        print("[FAILED] SOCIAL_BROWSER_FALLBACK 只接受 0 或 1", file=sys.stderr)
         return 2
-    # Credentials provide session data, never permission to launch a browser.
-    # Preserve collector defaults (and the zero-argument loader contract) when
-    # neither CLI nor global environment supplies an explicit policy.
     adapter_options: dict[str, Any] = {}
     if any(loaded_cookie_records.values()):
         adapter_options.update({
-            f"{platform}_cookie_records": records
-            for platform, records in loaded_cookie_records.items()
+            f"{p}_cookie_records": records
+            for p, records in loaded_cookie_records.items()
         })
     if browser_fallback is not None or env_value is not None:
         enabled = browser_fallback if browser_fallback is not None else env_value == "1"
@@ -2196,92 +2043,30 @@ def run(
         print("[FAILED] 账号主页 URL 权限或路径格式无效", file=sys.stderr)
         return 2
     adapter = _pick(adapters, routing_url)
-    if (
-        "douyin" in explicit_cookie_provided
-        and douyin_cookie_records
-        and getattr(adapter, "platform", None) != "douyin"
+    for cookie_plat, cookie_label in (
+        ("douyin", "抖音"),
+        ("bilibili", "B站"),
+        ("weibo", "微博"),
+        ("xiaohongshu", "小红书"),
     ):
-        print("[FAILED] --douyin-cookie-file 只适用于抖音账号主页", file=sys.stderr)
-        return 2
-    if (
-        "bilibili" in explicit_cookie_provided
-        and bilibili_cookie_records
-        and getattr(adapter, "platform", None) != "bilibili"
-    ):
-        print("[FAILED] --bilibili-cookie-file 只适用于B站账号主页", file=sys.stderr)
-        return 2
-    if (
-        "weibo" in explicit_cookie_provided
-        and weibo_cookie_records
-        and getattr(adapter, "platform", None) != "weibo"
-    ):
-        print("[FAILED] --weibo-cookie-file 只适用于微博账号主页", file=sys.stderr)
-        return 2
-    if (
-        "xiaohongshu" in explicit_cookie_provided
-        and xiaohongshu_cookie_records
-        and getattr(adapter, "platform", None) != "xiaohongshu"
-    ):
-        print("[FAILED] --xiaohongshu-cookie-file 只适用于小红书账号主页", file=sys.stderr)
-        return 2
+        if (
+            cookie_plat in explicit_cookie_provided
+            and loaded_cookie_records[cookie_plat]
+            and getattr(adapter, "platform", None) != cookie_plat
+        ):
+            print(
+                f"[FAILED] --{cookie_plat}-cookie-file 只适用于{cookie_label}账号主页",
+                file=sys.stderr,
+            )
+            return 2
     if adapter is None:
-        # URL 不属于任何已加载平台 → UNSUPPORTED_PLATFORM(见 exceptions.md §1)
-        # 内联列出本次实际加载的适配器平台与示例 URL 形态,避免用户看到
-        # 干瘪的 stop_reason 后还要翻 SKILL.md。微博是 P1 条件支持,仅当
-        # 适配器被本次加载时才会出现在列表里。
-        loaded = sorted(
-            (a.platform for a in adapters),
-            key=lambda p: {
-                "bilibili": 0, "douyin": 1, "weibo": 2, "xiaohongshu": 3,
-            }.get(p, 9),
-        )
-        url_examples = {
-            "bilibili": "https://space.bilibili.com/<uid>",
-            "douyin": "https://www.douyin.com/user/<sec_uid>",
-            "weibo": "https://weibo.com/u/<uid>",
-            "xiaohongshu": "https://www.xiaohongshu.com/user/profile/<user_id>",
-        }
-        if loaded:
-            examples = " ; ".join(
-                f"{p}={url_examples.get(p, '?')}" for p in loaded
-            )
-            print(
-                f"[FAILED] 无支持的适配器 (stop_reason={SR_UNSUPPORTED}); "
-                f"已加载平台: {examples}",
-                file=sys.stderr,
-            )
-        else:
-            print(
-                f"[FAILED] 无支持的适配器 (stop_reason={SR_UNSUPPORTED})",
-                file=sys.stderr,
-            )
+        print(_format_unsupported_adapter_error(adapters), file=sys.stderr)
         return 2
 
-    if persist_cookie:
-        if cache_root is None:
-            print("[FAILED] Cookie 缓存目录不可用", file=sys.stderr)
-            return 2
-        for cookie_platform in sorted(explicit_cookie_provided):
-            target = os.path.join(
-                cache_root,
-                f"{cookie_platform}-cookies.json",
-            )
-            try:
-                save_cookie_records(
-                    loaded_cookie_records[cookie_platform],
-                    target,
-                    cookie_platform,
-                )
-            except Exception:
-                print(
-                    f"[FAILED] {cookie_platform} Cookie 无法安全持久化",
-                    file=sys.stderr,
-                )
-                return 2
-            print(
-                f"[OK] {cookie_platform} Cookie 已持久化到 {target}",
-                file=sys.stderr,
-            )
+    if persist_cookie and not _persist_explicit_cookies(
+        cache_root, explicit_cookie_provided, loaded_cookie_records
+    ):
+        return 2
 
     platform = adapter.platform
     adapter_canonicalizer = getattr(adapter, "canonicalize_profile_url", None)
@@ -2293,9 +2078,7 @@ def run(
     if canonical_url is None:
         print("[FAILED] 账号主页 URL 不符合平台公开路径规范", file=sys.stderr)
         return 2
-    if resume and (
-        platform != resume_platform or canonical_url != resume_profile_url
-    ):
+    if resume and (platform != resume_platform or canonical_url != resume_profile_url):
         print("[FAILED] 增量续采账号身份与来源不一致", file=sys.stderr)
         return 2
     if checkpoint_state is not None and (
@@ -2318,30 +2101,21 @@ def run(
     reservation: _WorkspaceReservation
     try:
         if resume:
-            reservation = _reserve_resume_workspace(
-                str(out_dir), resume_out=resume_out, date=date
-            )
+            reservation = _reserve_resume_workspace(str(out_dir), resume_out=resume_out, date=date)
         elif out_dir:
             reservation = _prepare_explicit_workspace(out_dir)
         else:
-            reservation = _reserve_default_workspace(
-                f"{platform}-{account}-{date}"
-            )
+            reservation = _reserve_default_workspace(f"{platform}-{account}-{date}")
     except (OSError, WorkspaceContractError):
         print("[FAILED] 输出目录无法安全预留", file=sys.stderr)
         return 2
     ws = reservation.path
     src = reservation.source_path
 
-    # 增量续采:基于既有 posts 的 published_at / bvid 去重续采,避免重复打满配额
-    # 规范化日期范围(中国平台默认 +08:00);增量续采时起点取既有最新发布时间
     date_from_iso = user_from
     date_to_iso = user_to
-    date_range = None
-    if date_from_iso or date_to_iso:
-        date_range = (date_from_iso, date_to_iso)
+    date_range = (date_from_iso, date_to_iso) if (date_from_iso or date_to_iso) else None
 
-    # 执行前回显:平台、采集范围、最大数量、评论开关(见 SKILL.md §1「任务创建」)
     echo_parts = [
         f"platform={platform}",
         f"limit={requested_count}",
@@ -2349,20 +2123,14 @@ def run(
         f"include_comments={include_comments}",
     ]
     if collect_all:
-        echo_parts.extend([
-            "all=on",
-            f"max_seconds={max_seconds}",
-            f"max_scrolls={max_scrolls}",
-        ])
+        echo_parts.extend(["all=on", f"max_seconds={max_seconds}", f"max_scrolls={max_scrolls}"])
     if resume_mode:
         echo_parts.append(f"resume=on existing={len(existing_posts)} since={date_from_iso}")
     if checkpoint_out is not None:
         echo_parts.append("checkpoint=on")
     if checkpoint_state is not None:
-        echo_parts.append(
-            f"checkpoint_resume=on existing={len(checkpoint_state['posts'])}"
-        )
-    print(f"[echo] " + " ".join(echo_parts))
+        echo_parts.append(f"checkpoint_resume=on existing={len(checkpoint_state['posts'])}")
+    print("[echo] " + " ".join(echo_parts))
 
     collected_at = datetime.now(_BEIJING).isoformat()
     task_status = "COLLECTING"
@@ -2370,44 +2138,28 @@ def run(
         checkpoint_state["stop_reason"] if checkpoint_state is not None else None
     )
     error_log: list[dict] = (
-        list(checkpoint_state["error_log"])
-        if checkpoint_state is not None
-        else []
+        list(checkpoint_state["error_log"]) if checkpoint_state is not None else []
     )
-    posts: list = (
-        list(checkpoint_state["posts"])
-        if checkpoint_state is not None
-        else []
-    )
+    posts: list = list(checkpoint_state["posts"]) if checkpoint_state is not None else []
     profile: dict = {}
     collection_coverage: dict = (
         dict(checkpoint_state["collection_coverage"])
         if checkpoint_state is not None
-        else (
-            {"requested_all": True, "max_items": max_items}
-            if collect_all
-            else {}
-        )
+        else ({"requested_all": True, "max_items": max_items} if collect_all else {})
     )
     comment_collection: dict = {}
     detail_unavailable_count = 0
-
     access_diagnostic_code: str | None = None
     access_platform_response_code: int | None = None
 
     def persist_access_failure(reason: str) -> int | None:
-        error = {
-            "url": safe_url,
-            "stage": "check_access",
-            "error_code": reason,
-            "message": _ERROR_STAGE_MESSAGES["check_access"],
-            "occurred_at": _event_timestamp(),
-            "retryable": False,
-        }
-        if access_diagnostic_code is not None:
-            error["diagnostic_code"] = access_diagnostic_code
-        if access_platform_response_code is not None:
-            error["platform_response_code"] = access_platform_response_code
+        error = _make_error_entry(
+            "check_access",
+            reason,
+            url=safe_url,
+            diagnostic_code=access_diagnostic_code,
+            platform_response_code=access_platform_response_code,
+        )
         try:
             with execution_timer.phase("persist"):
                 _write_report(
@@ -2449,28 +2201,19 @@ def run(
             return None
         except WorkspaceCommitIndeterminate:
             raise
-        except (
-            WorkspaceCapabilityError,
-            WorkspaceExistsError,
-            WorkspaceIdentityError,
-            WorkspaceVerificationError,
-        ):
+        except _WORKSPACE_IDENTITY_EXCEPTIONS:
             return 2
         except WorkspaceError:
             return 3
 
-    # 1) check_access:不绕过任何保护(见 base.py / exceptions.md §2)
     access_failed = False
     if checkpoint_state is None:
         try:
             with execution_timer.phase("check_access"):
                 access = adapter.check_access(url)
         except Exception as e:
-            # 适配器未启用(WeiboCollector._require_enabled 抛 RuntimeError 携 ADAPTER_UNAVAILABLE)
             stop_reason = _stop_reason_from_exc(e)
-            access_diagnostic_code = _safe_diagnostic_code(
-                getattr(e, "diagnostic_code", None)
-            )
+            access_diagnostic_code = _safe_diagnostic_code(getattr(e, "diagnostic_code", None))
             access_platform_response_code = _safe_platform_response_code(
                 getattr(e, "platform_response_code", None)
             )
@@ -2479,17 +2222,14 @@ def run(
         else:
             if not access.get("accessible"):
                 stop_reason = _safe_stop_reason(access.get("stop_reason"))
-                access_diagnostic_code = _safe_diagnostic_code(
-                    access.get("diagnostic_code")
-                )
+                access_diagnostic_code = _safe_diagnostic_code(access.get("diagnostic_code"))
                 access_platform_response_code = _safe_platform_response_code(
                     access.get("platform_response_code")
                 )
-                # check_access 阶段尚无已采数据,所有受阻场景统一 FAILED(见 exceptions.md §1)
                 task_status = "FAILED"
                 access_failed = True
     if access_failed:
-        persistence_failure = persist_access_failure(stop_reason)
+        persistence_failure = persist_access_failure(stop_reason)  # type: ignore[arg-type]
         if persistence_failure is not None:
             reservation.close()
             print("[FAILED] 输出产物无法安全提交", file=sys.stderr)
@@ -2498,7 +2238,6 @@ def run(
         reservation.close()
         return 3
 
-    # 2) 内容列表(先于资料,便于回填;失败不阻断资料写入)
     if checkpoint_state is None:
         try:
             with execution_timer.phase("collect_post_list"):
@@ -2511,9 +2250,7 @@ def run(
                         max_scrolls=max_scrolls,
                     )
                 else:
-                    posts = adapter.collect_post_list(
-                        url, limit=limit, date_range=date_range
-                    )
+                    posts = adapter.collect_post_list(url, limit=limit, date_range=date_range)
         except Exception as e:
             partial_posts = getattr(e, "partial_posts", None)
             if isinstance(partial_posts, list):
@@ -2534,19 +2271,15 @@ def run(
                             + [str(stop_reason).lower()]
                         )
                         post["platform_metrics"] = metrics
-            # 登录/验证/频控/解析失败 → PARTIAL(已有数据保留)或 FAILED(无已采数据)
             task_status = "PARTIAL" if posts else "FAILED"
-            entry = {
-                "url": safe_url, "stage": "collect_post_list",
-                "error_code": stop_reason,
-                "message": _ERROR_STAGE_MESSAGES["collect_post_list"],
-                "occurred_at": _event_timestamp(), "retryable": False,
-            }
-            if isinstance(diagnostic_code, str) and diagnostic_code:
-                entry["diagnostic_code"] = diagnostic_code
-            if platform_response_code is not None:
-                entry["platform_response_code"] = platform_response_code
-            error_log.append(entry)
+            _append_error_entry(
+                error_log,
+                "collect_post_list",
+                stop_reason,
+                url=safe_url,
+                diagnostic_code=diagnostic_code,
+                platform_response_code=platform_response_code,
+            )
             diagnostic_summary = (
                 f" diagnostic_code={diagnostic_code}"
                 if _safe_diagnostic_code(diagnostic_code) is not None
@@ -2578,18 +2311,15 @@ def run(
     ):
         stop_reason = SR_PARSER_FAILED
         task_status = "PARTIAL" if posts else "FAILED"
-        error_log.append({
-            "url": url,
-            "stage": "collection_coverage",
-            "error_code": SR_PARSER_FAILED,
-            "message": "全量采集覆盖账本缺少一致的末页完备性证据",
-            "occurred_at": _event_timestamp(),
-            "retryable": False,
-            "diagnostic_code": "ALL_POSTS_INCOMPLETE",
-        })
+        _append_error_entry(
+            error_log,
+            "collection_coverage",
+            SR_PARSER_FAILED,
+            url=url,
+            message="全量采集覆盖账本缺少一致的末页完备性证据",
+            diagnostic_code="ALL_POSTS_INCOMPLETE",
+        )
 
-    # limit 与 date_range 的交集:适配器可能仅应用其一,此处再做一次本地交集过滤
-    # (见 SKILL.md §1「采集数量和日期范围同时存在时,取两者共同限定的结果」)
     if posts and (date_from_iso or date_to_iso):
         posts = _filter_by_date(posts, date_from_iso, date_to_iso)
     duplicate_count = 0
@@ -2603,19 +2333,16 @@ def run(
     ):
         stop_reason = SR_PARSER_FAILED
         task_status = "PARTIAL"
-        error_log.append({
-            "url": safe_url,
-            "stage": "collect_post_list",
-            "error_code": SR_PARSER_FAILED,
-            "message": _ERROR_STAGE_MESSAGES["collect_post_list"],
-            "occurred_at": _event_timestamp(),
-            "retryable": False,
-            "diagnostic_code": "DUPLICATE_POSTS_DROPPED",
-        })
+        _append_error_entry(
+            error_log,
+            "collect_post_list",
+            SR_PARSER_FAILED,
+            url=safe_url,
+            diagnostic_code="DUPLICATE_POSTS_DROPPED",
+        )
     if posts and not resume_mode:
         posts = posts[:requested_count]
 
-    # 增量续采:合并既有帖子,按 post_id/bvid 去重(新抓取的覆盖旧的)
     new_count = len(posts) if not resume_mode else 0
     if resume_mode and existing_posts:
         posts, new_count = _merge_incremental(existing_posts, posts)
@@ -2623,17 +2350,8 @@ def run(
     _ensure_post_collection_status_contract(posts)
 
     if checkpoint_out is not None:
-        checkpoint_diagnostic_code = next(
-            (
-                code
-                for error in reversed(error_log)
-                if (
-                    code := _safe_diagnostic_code(
-                        error.get("diagnostic_code")
-                    )
-                ) is not None
-            ),
-            None,
+        checkpoint_diagnostic_code = _latest_matching_error_field(
+            error_log, _safe_diagnostic_code, "diagnostic_code"
         )
         try:
             _write_collection_checkpoint(
@@ -2650,12 +2368,7 @@ def run(
             )
         except WorkspaceCommitIndeterminate:
             raise
-        except (
-            WorkspaceCapabilityError,
-            WorkspaceExistsError,
-            WorkspaceIdentityError,
-            WorkspaceVerificationError,
-        ):
+        except _WORKSPACE_IDENTITY_EXCEPTIONS:
             reservation.close()
             print("[FAILED] checkpoint 输出目录身份已改变", file=sys.stderr)
             return 2
@@ -2663,14 +2376,13 @@ def run(
             reservation.close()
             print("[FAILED] checkpoint 产物无法安全提交", file=sys.stderr)
             return 3
+
     content_issue_count = sum(
         1
         for post in posts
-        if post.get("collection_status")
-        in {"PARTIAL", "FAILED", "DELETED", "RESTRICTED"}
+        if post.get("collection_status") in {"PARTIAL", "FAILED", "DELETED", "RESTRICTED"}
     )
 
-    # 3) 资料(失败不阻塞已采内容)
     try:
         with execution_timer.phase("collect_profile"):
             profile = adapter.collect_profile(url)
@@ -2681,12 +2393,9 @@ def run(
         profile_reason = _stop_reason_from_exc(e)
         stop_reason = _dominant_stop_reason(stop_reason, profile_reason)
         task_status = "PARTIAL" if posts else "FAILED"
-        error_log.append({
-            "url": safe_url, "stage": "collect_profile",
-            "error_code": profile_reason,
-            "message": _ERROR_STAGE_MESSAGES["collect_profile"],
-            "occurred_at": _event_timestamp(), "retryable": False,
-        })
+        _append_error_entry(
+            error_log, "collect_profile", profile_reason, url=safe_url
+        )
         print("[warn] 资料采集异常", file=sys.stderr)
         profile = {}
 
@@ -2717,7 +2426,6 @@ def run(
         except Exception:
             pass
 
-    # 4) 落盘原始数据与归一化 CSV(已采集数据必须保留,见 exceptions.md §2 规则 3)
     try:
         with execution_timer.phase("persist"):
             with reservation.open_text("source/profile.json") as f:
@@ -2733,7 +2441,6 @@ def run(
                 reservation=reservation,
             )
 
-            # 5) 评论(可选;失败不阻塞主任务,见 exceptions.md §1.1)
             if include_comments:
                 comment_collection = _collect_and_persist_comments(
                     adapter,
@@ -2746,10 +2453,7 @@ def run(
                 )
                 comment_stop_reason = comment_collection.get("stop_reason")
                 if comment_stop_reason in _TASK_PROTECTION_REASONS:
-                    stop_reason = _dominant_stop_reason(
-                        stop_reason,
-                        comment_stop_reason,
-                    )
+                    stop_reason = _dominant_stop_reason(stop_reason, comment_stop_reason)
                 print(
                     "[OK] 评论采样: "
                     f"attempted_posts={comment_collection['attempted_posts']} "
@@ -2759,12 +2463,7 @@ def run(
                 )
     except WorkspaceCommitIndeterminate:
         raise
-    except (
-        WorkspaceCapabilityError,
-        WorkspaceExistsError,
-        WorkspaceIdentityError,
-        WorkspaceVerificationError,
-    ):
+    except _WORKSPACE_IDENTITY_EXCEPTIONS:
         reservation.close()
         print("[FAILED] 输出目录身份已改变；拒绝写入", file=sys.stderr)
         return 2
@@ -2773,85 +2472,65 @@ def run(
         print("[FAILED] 输出产物序列化失败", file=sys.stderr)
         return 3
 
-    # 6) 最终任务状态:无 stop_reason → COMPLETED;有 stop_reason 但有数据 → PARTIAL
-    exhaustive_range_no_match = bool(
-        collect_all
-        and date_range is not None
-        and collection_coverage.get("is_exhaustive") is True
-        and collection_coverage.get("range_filter_applied") is True
-        and collection_coverage.get("range_no_match") is True
-        and collection_coverage.get("observed_post_count", 0) > 0
-        and collection_coverage.get("range_match_count") == 0
-        and not posts
+    task_status, stop_reason = _resolve_final_task_status(
+        stop_reason=stop_reason,
+        posts=posts,
+        profile=profile,
+        collect_all=collect_all,
+        date_range=date_range,
+        collection_coverage=collection_coverage,
+        detail_unavailable_count=detail_unavailable_count,
+        content_issue_count=content_issue_count,
     )
-    if stop_reason is None:
-        task_status = "COMPLETED" if posts or exhaustive_range_no_match else "FAILED"
-        if task_status == "COMPLETED" and (
-            detail_unavailable_count or content_issue_count
-        ):
-            task_status = "PARTIAL"
-        if not posts and not profile:
-            stop_reason = SR_NO_PUBLIC_CONTENT
-            task_status = "FAILED"
-    else:
-        # A verified public profile is still usable collection evidence even
-        # when the post list is unavailable.  Preserve the exact stop reason,
-        # but do not collapse a committed profile snapshot into a total task
-        # failure merely because strategy analysis cannot proceed.
-        task_status = "PARTIAL" if posts or _vis_count(profile) > 0 else "FAILED"
-
-    task_diagnostic_code = next(
-        (
-            code
-            for error in reversed(error_log)
-            if (
-                stop_reason is None
-                or error.get("error_code") == stop_reason
-            )
-            and (
-                code := _safe_diagnostic_code(error.get("diagnostic_code"))
-            ) is not None
-        ),
-        None,
+    task_diagnostic_code = _latest_matching_error_field(
+        error_log,
+        _safe_diagnostic_code,
+        "diagnostic_code",
+        match_stop_reason=True,
+        stop_reason=stop_reason,
     )
-    task_platform_response_code = next(
-        (
-            code
-            for error in reversed(error_log)
-            if (
-                stop_reason is None
-                or error.get("error_code") == stop_reason
-            )
-            and (
-                code := _safe_platform_response_code(
-                    error.get("platform_response_code")
-                )
-            ) is not None
-        ),
-        None,
+    task_platform_response_code = _latest_matching_error_field(
+        error_log,
+        _safe_platform_response_code,
+        "platform_response_code",
+        match_stop_reason=True,
+        stop_reason=stop_reason,
     )
 
     try:
         _write_report(
-            adapter, url, profile, posts, ws,
-            task_status=task_status, stop_reason=stop_reason,
+            adapter,
+            url,
+            profile,
+            posts,
+            ws,
+            task_status=task_status,
+            stop_reason=stop_reason,
             error_log=error_log,
-            incremental=resume_mode, existing_count=len(existing_posts),
+            incremental=resume_mode,
+            existing_count=len(existing_posts),
             new_count=new_count,
             collection_coverage=collection_coverage,
             comment_collection=comment_collection,
             reservation=reservation,
         )
         _write_task_json(
-            ws, platform=platform, profile_url=url,
-            task_id=task_id, analysis_goal=analysis_goal,
+            ws,
+            platform=platform,
+            profile_url=url,
+            task_id=task_id,
+            analysis_goal=analysis_goal,
             requested_limit=requested_count,
-            date_from=date_from_iso, date_to=date_to_iso,
-            include_comments=include_comments, task_status=task_status,
+            date_from=date_from_iso,
+            date_to=date_to_iso,
+            include_comments=include_comments,
+            task_status=task_status,
             enrich_details=enrich_details,
-            stop_reason=stop_reason, collected_count=len(posts),
+            stop_reason=stop_reason,
+            collected_count=len(posts),
             collected_at=collected_at,
-            incremental=resume_mode, existing_count=len(existing_posts),
+            incremental=resume_mode,
+            existing_count=len(existing_posts),
             new_count=new_count,
             resume_source_format=resume_source_format,
             resume_source_digest=resume_source_digest,
@@ -2867,12 +2546,7 @@ def run(
         reservation.commit()
     except WorkspaceCommitIndeterminate:
         raise
-    except (
-        WorkspaceCapabilityError,
-        WorkspaceExistsError,
-        WorkspaceIdentityError,
-        WorkspaceVerificationError,
-    ):
+    except _WORKSPACE_IDENTITY_EXCEPTIONS:
         reservation.close()
         print("[FAILED] 输出目录身份已改变；拒绝写入", file=sys.stderr)
         return 2
@@ -2881,19 +2555,16 @@ def run(
         print("[FAILED] 输出产物提交失败", file=sys.stderr)
         return 3
 
+    summary = (
+        f"平台={platform} 资料可见字段={_vis_count(profile)} "
+        f"内容条数={len(posts)} task_status={task_status} "
+        f"stop_reason={stop_reason if stop_reason else 'null'}"
+    )
     if task_status == "FAILED":
         print(f"[COMMITTED] 输出目录: {ws}")
-        print(
-            f"[FAILED] 平台={platform} 资料可见字段={_vis_count(profile)} "
-            f"内容条数={len(posts)} task_status={task_status} "
-            f"stop_reason={stop_reason if stop_reason else 'null'}"
-        )
+        print(f"[FAILED] {summary}")
     else:
-        print(
-            f"[OK] 平台={platform} 资料可见字段={_vis_count(profile)} "
-            f"内容条数={len(posts)} task_status={task_status} "
-            f"stop_reason={stop_reason if stop_reason else 'null'}"
-        )
+        print(f"[OK] {summary}")
         print(f"[OK] 输出目录: {ws}")
     reservation.close()
     return 0 if task_status != "FAILED" else 3
@@ -2901,20 +2572,13 @@ def run(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="公开社交媒体账号采集")
-    ap.add_argument(
-        "url",
-        nargs="?",
-        help="账号主页 URL,如 https://space.bilibili.com/123",
-    )
+    ap.add_argument("url", nargs="?", help="账号主页 URL,如 https://space.bilibili.com/123")
     range_group = ap.add_mutually_exclusive_group()
     range_group.add_argument(
         "--limit",
         type=int,
         default=None,
-        help=(
-            "明确只采集最近 N 条（1-100）；省略时 B站/抖音默认有界完整采集，"
-            "微博/小红书默认最近 30 条"
-        ),
+        help="明确只采集最近 N 条（1-100）；省略时 B站/抖音默认有界完整采集，微博/小红书默认最近 30 条",
     )
     range_group.add_argument(
         "--all",
@@ -2922,123 +2586,68 @@ def main() -> None:
         action="store_true",
         help="在安全预算内采集 B站或抖音公开作品直到明确末页",
     )
-    ap.add_argument(
-        "--max-items",
-        type=int,
-        default=None,
-        help="完整采集最大保留作品数(默认10000,硬上限50000)",
-    )
-    ap.add_argument(
-        "--max-seconds",
-        type=float,
-        default=None,
-        help="完整采集最长秒数(默认1800,硬上限14400)",
-    )
-    ap.add_argument(
-        "--max-scrolls",
-        type=int,
-        default=None,
-        help="完整采集最大滚动次数(默认2000,硬上限20000)",
-    )
-    ap.add_argument(
-        "--out", default=None, help="输出目录(默认 workspace/<platform>-<account>-<date>/)"
-    )
-    ap.add_argument(
-        "--analysis-goal",
-        default=None,
-        help="可选分析目标（最多500字符，不允许控制字符）",
-    )
+    ap.add_argument("--max-items", type=int, default=None, help="完整采集最大保留作品数(默认10000,硬上限50000)")
+    ap.add_argument("--max-seconds", type=float, default=None, help="完整采集最长秒数(默认1800,硬上限14400)")
+    ap.add_argument("--max-scrolls", type=int, default=None, help="完整采集最大滚动次数(默认2000,硬上限20000)")
+    ap.add_argument("--out", default=None, help="输出目录(默认 workspace/<platform>-<account>-<date>/)")
+    ap.add_argument("--analysis-goal", default=None, help="可选分析目标（最多500字符，不允许控制字符）")
     ap.add_argument("--comments", action="store_true", help="开启评论采样(默认关)")
-    ap.add_argument(
-        "--enrich-details",
-        action="store_true",
-        help="仅对缺少公开基础字段的抖音作品补充详情",
-    )
+    ap.add_argument("--enrich-details", action="store_true", help="仅对缺少公开基础字段的抖音作品补充详情")
     ap.add_argument("--date-from", default=None, help="起始日期 YYYY-MM-DD 或 ISO 8601(北京时间)")
     ap.add_argument("--date-to", default=None, help="结束日期 YYYY-MM-DD 或 ISO 8601(北京时间)")
     ap.add_argument(
-        "--resume", action="store_true",
-        help="增量续采:核验 --out 指向的同平台、同账号不可变采集提交,以其最新 published_at "
-             "为起点续采,按 post_id/bvid 去重合并(新覆盖旧),并写入新的不可变任务目录。"
-             "必须配合 --out。",
+        "--resume",
+        action="store_true",
+        help=(
+            "增量续采:核验 --out 指向的同平台、同账号不可变采集提交,以其最新 published_at "
+            "为起点续采,按 post_id/bvid 去重合并(新覆盖旧),并写入新的不可变任务目录。必须配合 --out。"
+        ),
     )
-    ap.add_argument(
-        "--resume-out",
-        default=None,
-        help="增量续采的新输出目录；省略时原子预留 OLD-resume-<date> 及数字后缀。",
-    )
-    ap.add_argument(
-        "--since", default=None,
-        help="增量续采起点(YYYY-MM-DD 或 ISO 8601,北京时间);覆盖从既有数据推导的起始时间。仅与 --resume 联用。",
-    )
-    ap.add_argument(
-        "--checkpoint-out",
-        default=None,
-        help="在内容列表阶段创建独立、密封且只读的恢复点目录。",
-    )
-    ap.add_argument(
-        "--resume-checkpoint",
-        default=None,
-        help="核验密封恢复点后跳过访问和列表采集，继续写入新 --out。",
-    )
+    ap.add_argument("--resume-out", default=None, help="增量续采的新输出目录；省略时原子预留 OLD-resume-<date> 及数字后缀。")
+    ap.add_argument("--since", default=None, help="增量续采起点(YYYY-MM-DD 或 ISO 8601,北京时间);仅与 --resume 联用。")
+    ap.add_argument("--checkpoint-out", default=None, help="在内容列表阶段创建独立、密封且只读的恢复点目录。")
+    ap.add_argument("--resume-checkpoint", default=None, help="核验密封恢复点后跳过访问和列表采集，继续写入新 --out。")
     browser_group = ap.add_mutually_exclusive_group()
     browser_group.add_argument(
-        "--browser-fallback", dest="browser_fallback", action="store_true",
+        "--browser-fallback",
+        dest="browser_fallback",
+        action="store_true",
         help="显式启用临时浏览器传输层降级（系统安装或已有 Playwright 缓存）。",
     )
     browser_group.add_argument(
-        "--no-browser-fallback", dest="browser_fallback", action="store_false",
+        "--no-browser-fallback",
+        dest="browser_fallback",
+        action="store_false",
         help="禁止启动临时浏览器；仅使用 HTTP/SSR 快速路径。",
     )
     ap.set_defaults(browser_fallback=None)
-    ap.add_argument(
-        "--douyin-cookie-file",
-        default=None,
-        help="用户主动提供的抖音 Cookie JSON/文本文件；默认仅注入该任务临时浏览器。",
-    )
-    ap.add_argument(
-        "--bilibili-cookie-file",
-        default=None,
-        help="用户主动提供的B站 Cookie JSON/文本文件；默认仅在该任务进程内使用。",
-    )
-    ap.add_argument(
-        "--weibo-cookie-file",
-        default=None,
-        help="用户主动提供的微博 Cookie JSON/文本文件；默认仅在该任务进程内使用。",
-    )
-    ap.add_argument(
-        "--xiaohongshu-cookie-file",
-        default=None,
-        help="用户主动提供的小红书 Cookie JSON/文本文件；默认仅在该任务进程内使用。",
-    )
+    ap.add_argument("--douyin-cookie-file", default=None, help="用户主动提供的抖音 Cookie JSON/文本文件。")
+    ap.add_argument("--bilibili-cookie-file", default=None, help="用户主动提供的B站 Cookie JSON/文本文件。")
+    ap.add_argument("--weibo-cookie-file", default=None, help="用户主动提供的微博 Cookie JSON/文本文件。")
+    ap.add_argument("--xiaohongshu-cookie-file", default=None, help="用户主动提供的小红书 Cookie JSON/文本文件。")
     ap.add_argument(
         "--persist-cookie",
         action="store_true",
-        help="把本次 --xxx-cookie-file 提供的内容落盘到 workspace/<platform>-cookies.json(权限 0600),供后续同平台任务自动加载。",
+        help="把本次 --xxx-cookie-file 提供的内容落盘到 workspace/<platform>-cookies.json(权限 0600)。",
     )
-    ap.add_argument(
-        "--cookie-store-path",
-        default=None,
-        help="覆盖 Cookie 持久化/自动加载根目录(默认仓库 workspace/)。",
-    )
+    ap.add_argument("--cookie-store-path", default=None, help="覆盖 Cookie 持久化/自动加载根目录(默认仓库 workspace/)。")
     ap.add_argument(
         "--clear-cached-cookie",
         default=None,
         choices=("bilibili", "douyin", "weibo", "xiaohongshu"),
-        help="删除 workspace/<platform>-cookies.json 后退出；用于撤回已持久化的 Cookie。",
+        help="删除 workspace/<platform>-cookies.json 后退出。",
     )
     args = ap.parse_args()
+    cookie_arg_values = (
+        args.bilibili_cookie_file,
+        args.douyin_cookie_file,
+        args.weibo_cookie_file,
+        args.xiaohongshu_cookie_file,
+    )
     if args.clear_cached_cookie is not None:
         if args.url is not None:
             ap.error("--clear-cached-cookie 是独立操作，不接受账号 URL")
-        if args.persist_cookie or any(
-            (
-                args.bilibili_cookie_file,
-                args.douyin_cookie_file,
-                args.weibo_cookie_file,
-                args.xiaohongshu_cookie_file,
-            )
-        ):
+        if args.persist_cookie or any(cookie_arg_values):
             ap.error("--clear-cached-cookie 不能与 Cookie 导入或持久化参数联用")
         from collectors.cookie_loader import delete_cached_cookie_records
 
@@ -3046,10 +2655,7 @@ def main() -> None:
         if cache_root is None:
             print("[FAILED] Cookie 缓存目录不可用", file=sys.stderr)
             raise SystemExit(2)
-        deleted = delete_cached_cookie_records(
-            cache_root,
-            args.clear_cached_cookie,
-        )
+        deleted = delete_cached_cookie_records(cache_root, args.clear_cached_cookie)
         print(
             json.dumps(
                 {
@@ -3064,38 +2670,23 @@ def main() -> None:
         raise SystemExit(0)
     if args.url is None:
         ap.error("采集任务必须提供账号主页 URL")
-    if args.persist_cookie and not any(
-        (
-            args.bilibili_cookie_file,
-            args.douyin_cookie_file,
-            args.weibo_cookie_file,
-            args.xiaohongshu_cookie_file,
-        )
-    ):
+    if args.persist_cookie and not any(cookie_arg_values):
         ap.error("--persist-cookie 必须与一个 --<platform>-cookie-file 联用")
-    if args.since is not None and not args.resume:
-        ap.error("--since 必须与 --resume 联用")
-    if args.resume_out is not None and not args.resume:
-        ap.error("--resume-out 必须与 --resume 联用")
-    if args.checkpoint_out is not None and args.resume_checkpoint is not None:
-        ap.error("--checkpoint-out 与 --resume-checkpoint 不能联用")
-    if (
-        args.checkpoint_out is not None or args.resume_checkpoint is not None
-    ) and args.out is None:
-        ap.error("checkpoint 模式必须显式指定新的 --out")
-    if (
-        args.checkpoint_out is not None or args.resume_checkpoint is not None
-    ) and (
-        args.resume or args.resume_out is not None or args.since is not None
-    ):
-        ap.error("checkpoint 恢复不能与增量 --resume 混用")
+    cli_mode_error = _validate_mode_combinations(
+        resume=args.resume,
+        out_dir=args.out,
+        resume_out=args.resume_out,
+        since=args.since,
+        checkpoint_out=args.checkpoint_out,
+        resume_checkpoint=args.resume_checkpoint,
+        check_resume_requires_out=False,
+    )
+    if cli_mode_error is not None:
+        ap.error(cli_mode_error)
     limit = PUBLIC_LIMIT_DEFAULT if args.limit is None else args.limit
     collect_all = bool(
         args.collect_all
-        or (
-            args.limit is None
-            and _url_defaults_to_complete_collection(args.url)
-        )
+        or (args.limit is None and _url_defaults_to_complete_collection(args.url))
     )
     date_from_iso = _parse_date(args.date_from)
     date_to_iso = _default_date_to(args.date_to)
@@ -3106,11 +2697,20 @@ def main() -> None:
         print(f"[FAILED] --date-to 无法解析: {args.date_to}", file=sys.stderr)
         raise SystemExit(2)
     raise SystemExit(run(
-        args.url, limit, args.out, args.comments, date_from_iso, date_to_iso,
-        resume=args.resume, resume_out=args.resume_out, since=args.since,
+        args.url,
+        limit,
+        args.out,
+        args.comments,
+        date_from_iso,
+        date_to_iso,
+        resume=args.resume,
+        resume_out=args.resume_out,
+        since=args.since,
         browser_fallback=args.browser_fallback,
-        collect_all=collect_all, max_items=args.max_items,
-        max_seconds=args.max_seconds, max_scrolls=args.max_scrolls,
+        collect_all=collect_all,
+        max_items=args.max_items,
+        max_seconds=args.max_seconds,
+        max_scrolls=args.max_scrolls,
         enrich_details=args.enrich_details,
         analysis_goal=args.analysis_goal,
         checkpoint_out=args.checkpoint_out,
