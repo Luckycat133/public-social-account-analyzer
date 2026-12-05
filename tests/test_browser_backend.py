@@ -112,6 +112,15 @@ def test_find_browser_uses_existing_playwright_managed_chromium(
     browser.parent.mkdir(parents=True)
     browser.write_bytes(b"browser")
     browser.chmod(0o755)
+    real_access = os.access
+    if not real_access(browser, os.X_OK):
+        # Support basetemp on hardened noexec tmpfs mounts while still checking mode bits.
+        monkeypatch.setattr(
+            "collectors.browser_backend.os.access",
+            lambda p, m: bool(os.stat(p).st_mode & 0o111)
+            if m == os.X_OK
+            else real_access(p, m),
+        )
 
     monkeypatch.setattr("collectors.browser_backend._platform_key", lambda: "linux")
     monkeypatch.setenv("BROWSER_BIN", "")
@@ -441,6 +450,9 @@ class QueueWS:
 
     def send_text(self, text):
         self.sent.append(json.loads(text))
+
+    def recv_message():
+        pass
 
     def recv_message(self):
         return self.messages.pop(0) if self.messages else None

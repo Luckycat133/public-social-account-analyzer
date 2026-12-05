@@ -139,24 +139,35 @@ def test_packaged_archive_excludes_repo_only_paths(tmp_path) -> None:
             f"Archive contains forbidden fragment {fragment!r}: {offenders}"
         )
 
-    # 0.9.2 archive: 2 (SKILL.md, VERSION) + 1 agents + 1 assets
-    # + 17 references + 16 top-level scripts + 1 analysis/__init__.py
-    # + 3 analysis modules + 18 collectors = 59 files.
-    # We cap at 70 to leave headroom for hotfixes without allowing
-    # silent regressions back to the historical 80+ file range.
-    assert 50 <= len(names) <= 70, (
-        f"Archive has {len(names)} files; expected 50–70 after 0.9.2 trims"
+    # 0.9.12 modularized archive: 70 baseline files + 11 cohesive helper
+    # submodules extracted from collect.py (3), analyze.py (3),
+    # render_report.py (3), and _douyin_browser_transport.py (2) = 81 files.
+    assert 75 <= len(names) <= 85, (
+        f"Archive has {len(names)} files; expected 75–85 after modular split"
     )
 
-    # Spot-check that the entry-point files are present.
+    # Spot-check that the entry-point files and decomposed submodules are present.
     required = (
         "skill/SKILL.md",
         "skill/VERSION",
         "skill/scripts/collect.py",
+        "skill/scripts/_collect_cli.py",
+        "skill/scripts/_collect_session.py",
+        "skill/scripts/_collect_finalize.py",
         "skill/scripts/run_pipeline.py",
         "skill/scripts/analysis/__init__.py",
         "skill/scripts/analysis/analyze.py",
+        "skill/scripts/analysis/_metrics.py",
+        "skill/scripts/analysis/_cadence_coverage.py",
+        "skill/scripts/analysis/_evidence_builders.py",
+        "skill/scripts/analysis/render_report.py",
+        "skill/scripts/analysis/_report_html.py",
+        "skill/scripts/analysis/_report_patterns.py",
+        "skill/scripts/analysis/_report_sections.py",
         "skill/scripts/collectors/__init__.py",
+        "skill/scripts/collectors/_douyin_browser_transport.py",
+        "skill/scripts/collectors/_douyin_cdp_client.py",
+        "skill/scripts/collectors/_douyin_dom_extractors.py",
         "skill/assets/report-template.html",
     )
     for entry in required:
