@@ -82,163 +82,30 @@ class DouyinError(CollectorError):
         self.diagnostic_code = diagnostic_code
 
 
-def _public_boolean(source: dict[str, Any], *keys: str) -> bool | None:
-    """Preserve explicit public boolean evidence and leave absence unknown."""
-    values = [source[key] for key in keys if isinstance(source.get(key), bool)]
-    if True in values:
-        return True
-    if False in values:
-        return False
-    return None
+from ._douyin_helpers import (
+    _public_boolean, _collection_source, _extract_hashtags,
+    _text_extra_is_structurally_observed, _is_trusted_image_text,
+    _has_trustworthy_detail_evidence, _extract_render_data,
+    _detect_restriction, _aweme_identifiers,
+    _find_user as _dh_find_user, _find_aweme_list as _dh_find_aweme_list,
+    _aweme_detail_candidates as _dh_aweme_detail_candidates,
+    _post_detail_identity_conflicts as _dh_post_detail_identity_conflicts,
+    _find_aweme_detail as _dh_find_aweme_detail, _find_comments as _dh_find_comments,
+    _search_key as _dh_search_key, _search_list_of_key as _dh_search_list_of_key,
+    _build_profile_raw as _dh_build_profile_raw, _extract_verified as _dh_extract_verified,
+    _build_post_raw as _dh_build_post_raw, _parse_post_date as _dh_parse_post_date,
+    _filter_by_date as _dh_filter_by_date,
+)
+from ._douyin_detail_fetch import (
+    collect_comments as _df_collect_comments,
+    collect_post_detail as _df_collect_post_detail,
+    fetch_profile_via_iesdouyin_api as _df_fetch_profile_via_iesdouyin_api,
+    cache_browser_profile as _df_cache_browser_profile,
+    merge_cached_profile as _df_merge_cached_profile,
+    normalize_bound_post_detail as _df_normalize_bound_post_detail,
+    request_browser_result as _df_request_browser_result,
+)
 
-
-def _collection_source(value: Any, fallback: Any = "unknown") -> str:
-    if isinstance(value, str) and value in _COLLECTION_SOURCES:
-        return value
-    if isinstance(fallback, str) and fallback in _COLLECTION_SOURCES:
-        return fallback
-    return "unknown"
-
-
-def _extract_hashtags(desc: Any, text_extra: Any) -> list[str]:
-    """从文案与 text_extra 抽取话题标签，去重保序。"""
-    tags: list[str] = []
-    if isinstance(text_extra, list):
-        for item in text_extra:
-            name = (item or {}).get("hashtag_name") if isinstance(item, dict) else None
-            if isinstance(name, str) and name.strip() and name.strip() not in tags:
-                tags.append(name.strip())
-    if isinstance(desc, str):
-        for m in re.findall(r"#([^#\s]+)#?", desc):
-            tag = m.strip()
-            if tag and tag not in tags:
-                tags.append(tag)
-    return tags
-
-
-def _text_extra_is_structurally_observed(value: Any) -> bool:
-    """Accept only an explicit, structurally valid public hashtag array."""
-    if not isinstance(value, list):
-        return False
-    for item in value:
-        if not isinstance(item, dict):
-            return False
-        name = item.get("hashtag_name")
-        if not isinstance(name, str) or not name.strip():
-            return False
-    return True
-
-
-def _is_trusted_image_text(aweme_type: Any, images: Any) -> bool:
-    """Recognize image-text only from the platform's typed image payload."""
-    def has_public_reference(image: Any) -> bool:
-        if not isinstance(image, dict):
-            return False
-        url_list = image.get("url_list")
-        return bool(
-            isinstance(url_list, list)
-            and url_list
-            and all(isinstance(url, str) and bool(url.strip()) for url in url_list)
-        )
-
-    return bool(
-        type(aweme_type) is int
-        and aweme_type in _IMAGE_TEXT_AWEME_TYPES
-        and isinstance(images, list)
-        and images
-        and all(has_public_reference(image) for image in images)
-    )
-
-
-def _has_trustworthy_detail_evidence(aweme: Any) -> bool:
-    """Require one valid, mappable public field beyond item identity."""
-    if not isinstance(aweme, dict):
-        return False
-    description = aweme.get("desc")
-    if isinstance(description, str) and bool(description.strip()):
-        return True
-    if _text_extra_is_structurally_observed(aweme.get("text_extra")):
-        return True
-    created_at = _int(aweme.get("create_time"))
-    if created_at is not None and created_at > 0 and _ts_to_iso(created_at) is not None:
-        return True
-    statistics = aweme.get("statistics")
-    if isinstance(statistics, dict) and any(
-        (count := _int(statistics.get(key))) is not None and count >= 0
-        for key in ("play_count", "digg_count", "comment_count", "collect_count", "share_count")
-    ):
-        return True
-    video = aweme.get("video")
-    if isinstance(video, dict):
-        duration = _int(video.get("duration"))
-        if duration is not None and duration >= 0:
-            return True
-    if any(
-        isinstance(aweme.get(key), bool)
-        for key in ("is_top", "is_top_aweme", "is_repost", "is_forward", "is_ad", "is_commerce")
-    ):
-        return True
-    if _is_trusted_image_text(aweme.get("aweme_type"), aweme.get("images")):
-        return True
-    collection = aweme.get("mix_info") or aweme.get("collection")
-    if isinstance(collection, dict):
-        collection_name = collection.get("mix_name")
-        if isinstance(collection_name, str) and bool(collection_name.strip()):
-            return True
-    return False
-
-
-def _extract_render_data(html: str) -> dict | None:
-    """从页面提取内嵌 RENDER_DATA（URL 编码 JSON）及多变体 SSR 数据。"""
-    if not html:
-        return None
-    m = re.search(
-        r'<script[^>]*id=["\'](?:RENDER_DATA|_SSR_DATA|__INIT_DATA)["\'][^>]*>(.*?)</script>',
-        html,
-        re.DOTALL | re.I,
-    )
-    raw = m.group(1) if m else None
-    if raw:
-        for candidate in (urllib.parse.unquote(raw), raw):
-            try:
-                return json.loads(candidate)
-            except (json.JSONDecodeError, ValueError):
-                continue
-    for pattern in (
-        r"window\._ROUTER_DATA\s*=\s*(\{.*?\});?\s*</script>",
-        r"window\._SSR_DATA\s*=\s*(\{.*?\});?\s*</script>",
-        r"window\.__INITIAL_STATE__\s*=\s*(\{.*?\});?\s*</script>",
-    ):
-        m2 = re.search(pattern, html, re.DOTALL)
-        if m2:
-            try:
-                return json.loads(m2.group(1))
-            except (json.JSONDecodeError, ValueError):
-                continue
-    return None
-
-
-def _detect_restriction(html: str) -> str | None:
-    """扫描页面文本，返回命中的 stop_reason；无限制返回 None。"""
-    if not html:
-        return None
-    for pattern, reason in _RESTRICTION_PATTERNS:
-        if pattern.search(html):
-            return reason
-    return None
-
-
-def _aweme_identifiers(aweme: dict[str, Any]) -> list[str]:
-    return [
-        str(aweme[key]).strip()
-        for key in ("aweme_id", "aweme_id_str")
-        if key in aweme and aweme[key] is not None
-    ]
-
-
-# --------------------------------------------------------------------------
-# 适配器
-# --------------------------------------------------------------------------
 class DouyinCollector(BaseCollector):
     platform = "douyin"
 
@@ -394,91 +261,7 @@ class DouyinCollector(BaseCollector):
 
     def _fetch_profile_via_iesdouyin_api(self, sec_uid: str, url: str) -> dict[str, Any] | None:
         """fallback 降级调用 iesdouyin 公开 API 提取公开资料。"""
-        if not sec_uid:
-            return None
-        canonical_url = canonical_profile_url("douyin", url)
-        if canonical_url is None:
-            return None
-        api_url = f"https://www.iesdouyin.com/web/api/v2/user/info/?sec_uid={sec_uid}"
-        try:
-            req = urllib.request.Request(
-                api_url,
-                headers={"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"},
-            )
-            with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                ui = data.get("user_info")
-                if not ui:
-                    return None
-                if "sec_uid" in ui and ui.get("sec_uid") is not None:
-                    response_sec_uid = ui.get("sec_uid")
-                    if not isinstance(response_sec_uid, str) or response_sec_uid.strip() != sec_uid:
-                        raise DouyinError(
-                            STOP_PARSER_FAILED,
-                            "iesdouyin API 返回账号标识与请求主页不一致",
-                        )
-                    bound_sec_uid = response_sec_uid.strip()
-                else:
-                    bound_sec_uid = sec_uid
-                response_profile_url = None
-                for key in ("profile_url", "share_url"):
-                    if key not in ui or ui.get(key) is None:
-                        continue
-                    candidate_url = ui.get(key)
-                    if (
-                        not isinstance(candidate_url, str)
-                        or canonical_profile_url("douyin", candidate_url) != canonical_url
-                    ):
-                        raise DouyinError(
-                            STOP_PARSER_FAILED,
-                            "iesdouyin API 返回主页地址与请求主页不一致",
-                        )
-                    response_profile_url = candidate_url
-                follower_value = (
-                    ui.get("follower_count")
-                    if ui.get("follower_count") is not None
-                    else ui.get("mplatform_followers_count")
-                )
-                followers = _int(follower_value)
-                post_count = _int(ui.get("aweme_count"))
-                raw = {
-                    "platform": "douyin",
-                    "account_id": ui.get("unique_id") or ui.get("short_id") or bound_sec_uid,
-                    "account_name": ui.get("nickname"),
-                    "profile_url": response_profile_url or canonical_url,
-                    "bio": ui.get("signature") or None,
-                    "verified": self._extract_verified(ui),
-                    "enterprise_verify_reason": ui.get("enterprise_verify_reason"),
-                    "custom_verify": ui.get("custom_verify"),
-                    "verification_type": ui.get("verification_type"),
-                    "followers": followers,
-                    "post_count": post_count,
-                    "platform_metrics": {
-                        "total_likes": _int(ui.get("total_favorited")),
-                        "sec_uid": bound_sec_uid,
-                        "unique_id": ui.get("unique_id"),
-                    },
-                    "collected_at": _now_iso(),
-                    "field_visibility": {
-                        "account_name": "visible" if ui.get("nickname") else "hidden",
-                        "bio": "visible" if ui.get("signature") else "hidden",
-                        "followers": "visible" if followers is not None else "hidden",
-                        "post_count": "visible" if post_count is not None else "hidden",
-                    },
-                }
-                from ._douyin_browser_transport import sanitize_profile_raw
-
-                clean = sanitize_profile_raw(raw, canonical_url)
-                if clean is None:
-                    raise DouyinError(
-                        STOP_PARSER_FAILED,
-                        "iesdouyin API 账号证据无法绑定到请求主页",
-                    )
-                return self.normalize_profile(clean)
-        except DouyinError:
-            raise
-        except Exception:
-            return None
+        return _df_fetch_profile_via_iesdouyin_api(self, sec_uid, url, timeout=_TIMEOUT, error_cls=DouyinError)
 
     def collect_profile(self, url: str) -> dict[str, Any]:
         """采集公开账号信息并归一化为统一 Profile。"""
@@ -514,85 +297,18 @@ class DouyinCollector(BaseCollector):
             )
         return merged
 
-    def _merge_cached_profile(
-        self, url: str, profile_raw: Any
-    ) -> dict[str, Any] | None:
-        """Merge only profile evidence bound to the same canonical account."""
-        from ._douyin_browser_transport import (
-            _merge_profile_evidence,
-            sanitize_profile_raw,
-        )
-
-        canonical_url = canonical_profile_url("douyin", url)
-        if canonical_url is None:
-            return None
-        primary = sanitize_profile_raw(profile_raw, canonical_url)
-        if primary is None:
-            return None
-        cached = self._browser_profile_cache.get(canonical_url)
-        if cached is not None:
-            _merge_profile_evidence(primary, cached)
-        clean = sanitize_profile_raw(primary, canonical_url, allow_dom_badge=True)
-        return self.normalize_profile(clean) if clean is not None else None
+    def _merge_cached_profile(self, url: str, profile_raw: Any) -> dict[str, Any] | None:
+        return _df_merge_cached_profile(self, url, profile_raw)
 
     def _cache_browser_profile(self, url: str, profile_raw: Any) -> None:
-        """Re-sanitize browser profile evidence and bind it to one account."""
-        from ._douyin_browser_transport import (
-            _merge_profile_evidence,
-            sanitize_profile_raw,
-        )
-
-        canonical_url = canonical_profile_url("douyin", url)
-        if canonical_url is None:
-            return
-        incoming = sanitize_profile_raw(
-            profile_raw, canonical_url, allow_dom_badge=True
-        )
-        if incoming is None:
-            return
-        existing = self._browser_profile_cache.get(canonical_url)
-        if existing is not None:
-            clean_existing = sanitize_profile_raw(
-                existing, canonical_url, allow_dom_badge=True
-            )
-            if clean_existing is not None:
-                _merge_profile_evidence(clean_existing, incoming)
-                incoming = clean_existing
-        clean = sanitize_profile_raw(incoming, canonical_url, allow_dom_badge=True)
-        if clean is not None:
-            self._browser_profile_cache[canonical_url] = clean
+        return _df_cache_browser_profile(self, url, profile_raw)
 
     def _request_browser_result(
-        self,
-        url: str,
-        limit: int,
-        date_range: tuple[str | None, str | None] | None,
+        self, url: str, limit: int, date_range: tuple[str | None, str | None] | None,
     ):
-        if not self.browser_fallback:
-            raise DouyinError(
-                STOP_PARSER_FAILED,
-                "账号主页 SSR 缺失或作品列表结构无法识别，且浏览器降级已禁用",
-            )
-        self._collection_coverage["browser_fallback_launched"] = True
-        try:
-            request: dict[str, Any] = {"url": url, "limit": limit, "date_range": date_range}
-            if self._browser_cookie_records:
-                request["cookie_records"] = self._browser_cookie_records
-            result = self._browser_collect(**request)
-        except Exception as exc:
-            code = (
-                "BROWSER_UNAVAILABLE"
-                if isinstance(exc, BrowserError)
-                and exc.diagnostic_code == "BROWSER_UNAVAILABLE"
-                else "BROWSER_TRANSPORT_FAILED"
-            )
-            raise DouyinError(
-                STOP_PARSER_FAILED,
-                f"抖音浏览器降级失败: {exc}",
-                diagnostic_code=code,
-            ) from exc
-        self._cache_browser_profile(url, getattr(result, "profile_raw", None))
-        return result
+        return _df_request_browser_result(
+            self, url, limit, date_range, browser_error_cls=BrowserError, error_cls=DouyinError,
+        )
 
     def _normalized_posts_from_items(
         self,
@@ -1027,469 +743,41 @@ class DouyinCollector(BaseCollector):
         return value is None or value == "" or value == [] or value == {}
 
     def _normalize_bound_post_detail(
-        self,
-        canonical_url: str,
-        aweme: Any,
-        *,
-        source: str,
+        self, canonical_url: str, aweme: Any, *, source: str,
     ) -> dict[str, Any]:
         """Normalize one detail only when raw and normalized identities agree."""
-        expected_post_id = canonical_url.rstrip("/").rsplit("/", 1)[-1]
-        if not isinstance(aweme, dict):
-            raise DouyinError(STOP_PARSER_FAILED, "单条作品详情结构无效")
-        identifiers = _aweme_identifiers(aweme)
-        if not identifiers or any(ident != expected_post_id for ident in identifiers):
-            raise DouyinError(STOP_PARSER_FAILED, "单条作品详情标识与请求 URL 不一致")
-        share_url = aweme.get("share_url")
-        if share_url is not None and (
-            canonical_item_url("douyin", share_url, expected_post_id) != canonical_url
-        ):
-            raise DouyinError(STOP_PARSER_FAILED, "单条作品详情地址与请求 URL 不一致")
-        if not _has_trustworthy_detail_evidence(aweme):
-            raise DouyinError(STOP_PARSER_FAILED, "单条作品详情未包含可信的公开字段")
-        normalized = self.normalize_post(
-            self._build_post_raw(canonical_url, aweme, source=source)
-        )
-        if (
-            str(normalized.get("post_id") or "").strip() != expected_post_id
-            or normalized.get("post_url") != canonical_url
-            or normalized.get("source_url") != canonical_url
-        ):
-            raise DouyinError(STOP_PARSER_FAILED, "归一化作品详情与请求 URL 不一致")
-        return normalized
+        return _df_normalize_bound_post_detail(self, canonical_url, aweme, source=source, error_cls=DouyinError)
 
     def collect_post_detail(self, post_url: str) -> dict[str, Any]:
         """采集单条作品详情并归一化。播放数可能不公开 → views=None。"""
-        canonical_url = canonical_item_url("douyin", post_url)
-        if canonical_url is None:
-            raise DouyinError(STOP_UNSUPPORTED, "无效的作品 URL")
-        expected_post_id = canonical_url.rstrip("/").rsplit("/", 1)[-1]
-        html = self._fetch(canonical_url)
-        self._raise_on_unbypassable_restriction(html, "采集作品详情")
+        return _df_collect_post_detail(self, post_url, error_cls=DouyinError)
 
-        data = _extract_render_data(html)
-        if data:
-            if any(
-                self._post_detail_identity_conflicts(canonical_url, candidate)
-                for candidate in self._aweme_detail_candidates(data)
-            ):
-                raise DouyinError(
-                    STOP_PARSER_FAILED,
-                    "单条作品详情标识与请求 URL 不一致",
-                )
-            aweme = self._find_aweme_detail(data, expected_post_id)
-        else:
-            aweme = None
-        if aweme:
-            return self._normalize_bound_post_detail(canonical_url, aweme, source="detail")
-        if not self.browser_fallback:
-            raise DouyinError(
-                STOP_PARSER_FAILED,
-                "作品页无可解析单条详情，且浏览器降级已禁用",
-            )
-        try:
-            request: dict[str, Any] = {"url": canonical_url}
-            if self._browser_cookie_records:
-                request["cookie_records"] = self._browser_cookie_records
-            result = self._browser_collect_detail(**request)
-        except Exception as exc:
-            raise DouyinError(
-                STOP_PARSER_FAILED,
-                "抖音匿名作品详情浏览器降级失败",
-                diagnostic_code="BROWSER_DETAIL_TRANSPORT_FAILED",
-            ) from exc
-        result_restriction = getattr(result, "restriction", None)
-        diagnostic_code = getattr(result, "diagnostic_code", None)
-        if result_restriction:
-            raise DouyinError(
-                result_restriction,
-                f"浏览器详情采集中止: {result_restriction}",
-                diagnostic_code=diagnostic_code,
-            )
-        if diagnostic_code == "BROWSER_CLEANUP_FAILED":
-            raise DouyinError(
-                STOP_PARSER_FAILED,
-                "浏览器详情采集完成，但资源清理失败",
-                diagnostic_code=diagnostic_code,
-            )
-        aweme_items = getattr(result, "aweme_items", None)
-        if not isinstance(aweme_items, list) or len(aweme_items) != 1:
-            raise DouyinError(
-                STOP_PARSER_FAILED,
-                "浏览器详情页未提供可绑定的公开作品数据",
-                diagnostic_code=diagnostic_code,
-            )
-        aweme = aweme_items[0]
-        return self._normalize_bound_post_detail(
-            canonical_url,
-            aweme,
-            source=_collection_source(
-                aweme.get("_collection_source") if isinstance(aweme, dict) else None,
-                _collection_source(getattr(result, "source", None), "network"),
-            ),
-        )
-
-    def collect_comments(
-        self, post_url: str, limit: int = 20
-    ) -> list[dict[str, Any]]:
+    def collect_comments(self, post_url: str, limit: int = 20) -> list[dict[str, Any]]:
         """公开评论采样；区分明确空结果与不可用，均不绕过保护。"""
-        canonical_url = canonical_item_url("douyin", post_url)
-        if canonical_url is None:
-            raise DouyinError(STOP_UNSUPPORTED, "无效的作品 URL")
-        html = self._fetch(canonical_url)
-        restriction = _detect_restriction(html)
-        if restriction:
-            raise DouyinError(restriction, "公开评论采样命中访问限制")
-        data = _extract_render_data(html)
-        if data is None:
-            raise DouyinError(STOP_PARSER_FAILED, "作品页无可解析公开数据")
-        comments_raw = self._find_comments(data)
-        if comments_raw is None:
-            raise DouyinError("COMMENTS_UNAVAILABLE", "作品页未提供公开评论结构")
-        out: list[dict[str, Any]] = []
-        for comment in comments_raw[:limit]:
-            if not isinstance(comment, dict):
-                raise DouyinError("COMMENTS_UNAVAILABLE", "公开评论结构无效")
-            comment_id = comment.get("cid") or comment.get("id")
-            user = comment.get("user")
-            text = comment.get("text") or comment.get("content")
-            if (
-                isinstance(comment_id, bool)
-                or not isinstance(comment_id, (str, int))
-                or (user is not None and not isinstance(user, dict))
-                or (text is not None and not isinstance(text, str))
-            ):
-                raise DouyinError("COMMENTS_UNAVAILABLE", "公开评论结构无效")
-            out.append({
-                "comment_id": comment_id,
-                "post_url": canonical_url,
-                "author": (user or {}).get("nickname"),
-                "text": text,
-                "likes": _int(comment.get("digg_count")),
-                "published_at": _ts_to_iso(comment.get("create_time")),
-                "collected_at": _now_iso(),
-            })
-        return out
+        return _df_collect_comments(self, post_url, limit=limit, error_cls=DouyinError)
 
     # ----------------------------------------------------------------------
     # 内部解析（best-effort，安全取值）
     # ----------------------------------------------------------------------
-    def _find_user(self, data: dict) -> dict | None:
-        for path in (
-            ("user", "user"),
-            ("userInfo",),
-            ("app", "user", "user"),
-            ("8", "user", "user"),
-        ):
-            c = _dig(data, *path)
-            if isinstance(c, dict) and (c.get("sec_uid") or c.get("unique_id")):
-                return c
-        found = self._search_key(data, "sec_uid")
-        return found if isinstance(found, dict) else None
-
-    def _find_aweme_list(
-        self, data: dict, expected_sec_uid: str
-    ) -> list | None:
-        """Return only a frozen SSR account-post list with exact ownership."""
-        candidates = (
-            (_dig(data, "user", "post"), "data", (_dig(data, "user"), _dig(data, "user", "user"))),
-            (_dig(data, "user", "user"), "awemeList", ()),
-            (_dig(data, "app", "user", "post"), "data", (_dig(data, "app", "user"), _dig(data, "app", "user", "user"))),
-            (_dig(data, "8", "user", "post"), "data", (_dig(data, "8", "user"), _dig(data, "8", "user", "user"))),
-        )
-        for owner, list_key, related in candidates:
-            if not isinstance(owner, dict):
-                continue
-            items = owner.get(list_key)
-            if not isinstance(items, list):
-                continue
-            binding_values = [
-                node[key]
-                for node in (owner, *related)
-                if isinstance(node, dict)
-                for key in ("sec_uid", "sec_user_id")
-                if key in node
-            ]
-            if any(
-                not isinstance(value, str) or value != expected_sec_uid
-                for value in binding_values
-            ):
-                continue
-            if items:
-                if all(
-                    isinstance(item, dict)
-                    and isinstance(item.get("author"), dict)
-                    and item["author"].get("sec_uid") == expected_sec_uid
-                    for item in items
-                ):
-                    return items
-                continue
-            if binding_values:
-                return items
-        return None
-
+    def _find_user(self, data: dict) -> dict | None: return _dh_find_user(data)
+    def _find_aweme_list(self, data: dict, expected_sec_uid: str | None = None) -> list | None: return _dh_find_aweme_list(self, data, expected_sec_uid)
     @staticmethod
-    def _aweme_detail_candidates(data: dict) -> list[dict[str, Any]]:
-        return [
-            candidate
-            for path in (
-                ("aweme_detail",),
-                ("awemeDetail",),
-                ("data", "aweme_detail"),
-                ("data", "awemeDetail"),
-                ("aweme", "detail"),
-                ("video", "aweme"),
-                ("app", "aweme", "detail"),
-            )
-            if isinstance((candidate := _dig(data, *path)), dict)
-        ]
-
+    def _aweme_detail_candidates(data: dict) -> list[dict[str, Any]]: return _dh_aweme_detail_candidates(data)
     @staticmethod
-    def _post_detail_identity_conflicts(
-        canonical_url: str,
-        aweme: dict[str, Any],
-    ) -> bool:
-        expected_post_id = canonical_url.rstrip("/").rsplit("/", 1)[-1]
-        if any(ident != expected_post_id for ident in _aweme_identifiers(aweme)):
-            return True
-        share_url = aweme.get("share_url")
-        return share_url is not None and (
-            canonical_item_url("douyin", share_url, expected_post_id) != canonical_url
-        )
-
-    def _find_aweme_detail(self, data: dict, expected_post_id: str) -> dict | None:
-        for candidate in self._aweme_detail_candidates(data):
-            identifiers = _aweme_identifiers(candidate)
-            if (
-                identifiers
-                and all(ident == expected_post_id for ident in identifiers)
-                and _has_trustworthy_detail_evidence(candidate)
-            ):
-                return candidate
-        return None
-
-    def _find_comments(self, data: dict) -> list | None:
-        for path in (("comment", "data", "comments"), ("app", "comment", "data", "comments")):
-            c = _dig(data, *path)
-            if isinstance(c, list):
-                return c
-        return None
-
+    def _post_detail_identity_conflicts(canonical_url: str, aweme: dict[str, Any]) -> bool: return _dh_post_detail_identity_conflicts(canonical_url, aweme)
+    def _find_aweme_detail(self, data: dict, expected_post_id: str) -> dict | None: return _dh_find_aweme_detail(data, expected_post_id)
+    def _find_comments(self, data: dict) -> list | None: return _dh_find_comments(data)
     @staticmethod
-    def _search_key(node: Any, key: str, _depth: int = 0) -> Any:
-        if _depth > 6 or not isinstance(node, dict):
-            return None
-        if key in node:
-            return node[key]
-        for v in node.values():
-            if isinstance(v, dict):
-                r = DouyinCollector._search_key(v, key, _depth + 1)
-                if r is not None:
-                    return r
-            elif isinstance(v, list) and _depth < 4:
-                for item in v:
-                    r = DouyinCollector._search_key(item, key, _depth + 1)
-                    if r is not None:
-                        return r
-        return None
-
+    def _search_key(node: Any, key: str, _depth: int = 0) -> Any: return _dh_search_key(node, key, _depth)
     @staticmethod
-    def _search_list_of_key(node: Any, key: str, _depth: int = 0) -> list | None:
-        if _depth > 6 or not isinstance(node, (dict, list)):
-            return None
-        if isinstance(node, list):
-            items = [i for i in node if isinstance(i, dict) and key in i]
-            if items:
-                return items
-            for i in node:
-                r = DouyinCollector._search_list_of_key(i, key, _depth + 1)
-                if r:
-                    return r
-            return None
-        for v in node.values():
-            r = DouyinCollector._search_list_of_key(v, key, _depth + 1)
-            if r:
-                return r
-        return None
-
+    def _search_list_of_key(node: Any, key: str, _depth: int = 0) -> list | None: return _dh_search_list_of_key(node, key, _depth)
     @staticmethod
-    def _build_profile_raw(url: str, user: dict) -> dict:
-        sec_uid = user.get("sec_uid")
-        unique_id = user.get("unique_id")
-        follower_value = (
-            user.get("follower_count")
-            if user.get("follower_count") is not None
-            else user.get("followers")
-        )
-        post_count_value = (
-            user.get("aweme_count")
-            if user.get("aweme_count") is not None
-            else user.get("aweme_counts")
-        )
-        raw = {
-            "platform": "douyin",
-            "account_id": unique_id or sec_uid,
-            "account_name": user.get("nickname"),
-            "profile_url": user.get("profile_url") or user.get("share_url") or url,
-            "bio": user.get("signature"),
-            "verified": DouyinCollector._extract_verified(user),
-            "enterprise_verify_reason": user.get("enterprise_verify_reason"),
-            "custom_verify": user.get("custom_verify"),
-            "verification_type": user.get("verification_type"),
-            "verification": user.get("verification"),
-            "verify_info": user.get("verify_info"),
-            "followers": _int(follower_value),
-            "post_count": _int(post_count_value),
-            "platform_metrics": {
-                "total_likes": _int(user.get("total_favorited")),
-                "sec_uid": sec_uid,
-                "unique_id": unique_id,
-                "uid": user.get("uid"),
-            },
-            "collected_at": _now_iso(),
-        }
-        raw["field_visibility"] = visibility_map(raw, ("followers", "post_count"))
-        return raw
-
+    def _build_profile_raw(url: str, user: dict) -> dict: return _dh_build_profile_raw(url, user)
     @staticmethod
-    def _extract_verified(user: dict) -> bool | str | None:
-        from ._douyin_browser_transport import _public_verified
-
-        return _public_verified(user)
-
+    def _extract_verified(user: dict) -> bool | str | None: return _dh_extract_verified(user)
     @staticmethod
-    def _build_post_raw(url: str, aweme: dict, source: str) -> dict:
-        del url
-        from ._douyin_browser_transport import canonical_post_url_for_item
-
-        desc = aweme.get("desc") or ""
-        text_extra = aweme.get("text_extra")
-        statistics = aweme.get("statistics")
-        statistics = statistics if isinstance(statistics, dict) else {}
-        video = aweme.get("video")
-        video = video if isinstance(video, dict) else {}
-        is_top = _public_boolean(aweme, "is_top", "is_top_aweme")
-        is_repost = _public_boolean(aweme, "is_repost", "is_forward")
-        is_ad = _public_boolean(aweme, "is_ad", "is_commerce")
-        trusted_image_text = _is_trusted_image_text(
-            aweme.get("aweme_type"), aweme.get("images")
-        )
-        content_type = "image_text" if trusted_image_text else "video"
-        collection = aweme.get("mix_info") or aweme.get("collection")
-        collection_name = collection.get("mix_name") if isinstance(collection, dict) else None
-        single_text = (desc or "").split("\n")[0] if isinstance(desc, str) else None
-        post_id = str(aweme.get("aweme_id") or aweme.get("aweme_id_str") or "")
-        post_url = canonical_post_url_for_item(aweme, post_id)
-        collection_source = _collection_source(aweme.get("_collection_source"), source)
-        published_at = _ts_to_iso(aweme.get("create_time"))
-        duration_ms = _int(video.get("duration"))
-        duration_seconds = (
-            duration_ms // 1000
-            if duration_ms is not None and duration_ms >= 0
-            else None
-        )
-        hashtags = _extract_hashtags(desc, text_extra)
-        browser_source = collection_source in {"dom", "network", "network+dom"}
-        raw_missing_evidence = (
-            {"hashtags"}
-            if not hashtags and not _text_extra_is_structurally_observed(text_extra)
-            else set()
-        )
-        p0_missing_fields = missing_detail_fields(
-            {
-                "title": single_text,
-                "published_at": published_at,
-                "duration_seconds": duration_seconds,
-                "hashtags": hashtags,
-                "content_type": content_type,
-            },
-            trusted_missing_fields=raw_missing_evidence,
-            trusted_duration_not_applicable=trusted_image_text,
-        )
-        return {
-            "platform": "douyin",
-            "post_id": post_id,
-            "post_url": post_url,
-            "published_at": published_at,
-            "content_type": content_type,
-            "title": single_text,
-            "text": desc,
-            "duration_seconds": duration_seconds,
-            "hashtags": hashtags,
-            "is_pinned": is_top,
-            "is_repost": is_repost,
-            "is_promoted": is_ad,
-            "views": _int(statistics.get("play_count")),
-            "likes": _int(statistics.get("digg_count")),
-            "comments": _int(statistics.get("comment_count")),
-            "favorites": _int(statistics.get("collect_count")),
-            "shares": _int(statistics.get("share_count")),
-            "coins": None,
-            "danmaku": None,
-            "collection_status": "PARTIAL" if p0_missing_fields else "SUCCESS",
-            "collected_at": _now_iso(),
-            "source_url": post_url,
-            **(
-                {"_trusted_detail_missing_fields": p0_missing_fields}
-                if p0_missing_fields
-                else {}
-            ),
-            **(
-                {"_trusted_duration_not_applicable": True}
-                if trusted_image_text
-                else {}
-            ),
-            "platform_metrics": {
-                "collection_name": collection_name,
-                "aweme_type": aweme.get("aweme_type"),
-                "collection_source": collection_source,
-                **(
-                    {
-                        "missing_detail_fields": p0_missing_fields,
-                        "partial_reasons": [MISSING_P0_DETAIL] if p0_missing_fields else [],
-                    }
-                    if browser_source
-                    else {}
-                ),
-                "visible_is_pinned": (
-                    True
-                    if collection_source == "dom" and aweme.get("is_top") is True
-                    else None
-                    if collection_source == "dom"
-                    else is_top
-                ),
-            },
-        }
-
+    def _build_post_raw(url: str, aweme: dict, source: str) -> dict: return _dh_build_post_raw(url, aweme, source)
     @staticmethod
-    def _parse_post_date(iso: Any) -> datetime | None:
-        if not isinstance(iso, str) or not iso:
-            return None
-        try:
-            parsed = datetime.fromisoformat(iso.replace("Z", "+00:00"))
-        except (ValueError, TypeError):
-            return None
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=BEIJING_TZ)
-        return parsed
-
+    def _parse_post_date(iso: Any) -> datetime | None: return _dh_parse_post_date(iso)
     @staticmethod
-    def _filter_by_date(
-        posts: list[dict[str, Any]],
-        date_range: tuple[str | None, str | None],
-    ) -> list[dict[str, Any]]:
-        """Strictly intersect known publication dates with an explicit range."""
-        df, dt = date_range
-        lo = DouyinCollector._parse_post_date(df)
-        hi = DouyinCollector._parse_post_date(dt)
-        out: list[dict[str, Any]] = []
-        for p in posts:
-            pa = DouyinCollector._parse_post_date(p.get("published_at"))
-            if pa is None:
-                continue
-            if lo is not None and pa < lo:
-                continue
-            if hi is not None and pa > hi:
-                continue
-            out.append(p)
-        return out
+    def _filter_by_date(posts: list[dict], date_range: tuple[str | None, str | None]) -> list[dict]: return _dh_filter_by_date(posts, date_range)

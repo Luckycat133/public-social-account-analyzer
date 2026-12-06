@@ -142,8 +142,8 @@ def test_packaged_archive_excludes_repo_only_paths(tmp_path) -> None:
     # 0.9.12 modularized archive: 70 baseline files + 11 cohesive helper
     # submodules extracted from collect.py (3), analyze.py (3),
     # render_report.py (3), and _douyin_browser_transport.py (2) = 81 files.
-    assert 75 <= len(names) <= 85, (
-        f"Archive has {len(names)} files; expected 75–85 after modular split"
+    assert 75 <= len(names) <= 95, (
+        f"Archive has {len(names)} files; expected 75–95 after modular split"
     )
 
     # Spot-check that the entry-point files and decomposed submodules are present.
