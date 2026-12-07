@@ -776,3 +776,36 @@ from _immutable_workspace_verify import (  # noqa: E402
 from _immutable_workspace_reader import (  # noqa: E402
     ResumeArtifact, _VerifiedReaderLeaf, VerifiedWorkspaceReader, read_resume_artifact, ensure_container,
 )
+
+import types as _types  # noqa: E402
+import _immutable_workspace_backends as _iw_backends  # noqa: E402
+import _immutable_workspace_guards as _iw_guards  # noqa: E402
+import _immutable_workspace_verify as _iw_verify  # noqa: E402
+import _immutable_workspace_reader as _iw_reader  # noqa: E402
+
+_IW_SUBMODULES = (_iw_backends, _iw_guards, _iw_verify, _iw_reader)
+
+
+class _WorkspaceFacadeModule(_types.ModuleType):
+    """Propagate monkeypatched hooks and attribute lookups on immutable_workspace to its submodules."""
+
+    def __getattr__(self, name: str) -> object:
+        for submod in _IW_SUBMODULES:
+            if name in submod.__dict__:
+                return submod.__dict__[name]
+        raise AttributeError(f"module {self.__name__!r} has no attribute {name!r}")
+
+    def __setattr__(self, name: str, value: object) -> None:
+        super().__setattr__(name, value)
+        for submod in _IW_SUBMODULES:
+            if name in submod.__dict__:
+                setattr(submod, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        super().__delattr__(name)
+        for submod in _IW_SUBMODULES:
+            if name in submod.__dict__:
+                delattr(submod, name)
+
+
+sys.modules[__name__].__class__ = _WorkspaceFacadeModule

@@ -109,6 +109,7 @@ from _immutable_workspace_verify import (
     _close_windows_workspace, _verify_windows_handles, _verify_posix_handles,
 )
 
+@dataclass(frozen=True)
 class ResumeArtifact:
     payload: bytes | None
     source_format: str
