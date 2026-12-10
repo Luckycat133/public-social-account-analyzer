@@ -164,6 +164,7 @@ def test_packaged_archive_excludes_repo_only_paths(tmp_path) -> None:
         "skill/scripts/analysis/_report_html.py",
         "skill/scripts/analysis/_report_patterns.py",
         "skill/scripts/analysis/_report_sections.py",
+        "skill/scripts/analysis/_report_performance.py",
         "skill/scripts/collectors/__init__.py",
         "skill/scripts/collectors/_douyin_browser_transport.py",
         "skill/scripts/collectors/_douyin_cdp_client.py",
