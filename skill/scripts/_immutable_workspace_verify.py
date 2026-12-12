@@ -100,6 +100,7 @@ from _immutable_workspace_backends import (
     _PosixDirectoryChain, _open_windows_regular_fd, preflight_backend,
 )
 
+@dataclass
 class _PosixWorkspaceHandles:
     chain: _PosixDirectoryChain
 
