@@ -114,11 +114,19 @@ def parse_dt(v: Any) -> Optional[datetime]:
     return dt
 
 
+def _has_publication_date(post: Dict[str, Any]) -> bool:
+    """Relative or yearless adapter labels may carry an inferred ISO timestamp."""
+    return (
+        isinstance(post.get("published_at"), datetime)
+        and post.get("published_at_precision") in ("date", "datetime")
+    )
+
+
 def format_published_at_for_boundary(post: Dict[str, Any]) -> Optional[str]:
     """Format a sample-boundary timestamp without inventing midnight precision."""
-    published_at = post.get("published_at")
-    if not isinstance(published_at, datetime):
+    if not _has_publication_date(post):
         return None
+    published_at = post["published_at"]
     if post.get("published_at_precision") == "date":
         return published_at.date().isoformat()
     return published_at.isoformat()
@@ -217,7 +225,7 @@ def filter_task_date_window(
     return [
         post
         for post in posts
-        if isinstance(post.get("published_at"), datetime)
+        if _has_publication_date(post)
         and (lower is None or post["published_at"] >= lower)
         and (upper is None or post["published_at"] <= upper)
     ]

@@ -406,6 +406,9 @@ def _normalize_post_record(
     if precision not in ("datetime", "date", "unknown"):
         if isinstance(raw_published, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_published.strip()):
             precision = "date"
+        elif platform in ("weibo", "xiaohongshu"):
+            # Older adapters expanded coarse labels into ISO strings before sealing.
+            precision = "unknown"
         else:
             precision = "datetime" if published is not None else "unknown"
 

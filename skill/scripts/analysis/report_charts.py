@@ -42,7 +42,7 @@ def svg_timeline_scatter(posts: list, width: int = 600, height: int = 240) -> st
     """时间轴散点图：published_at(x) × views(y)。仅含可见两项的数据点。"""
     pts: list = []
     for p in posts:
-        if not isinstance(p, dict):
+        if not isinstance(p, dict) or p.get("published_at_precision", "datetime") != "datetime":
             continue
         pa = p.get("published_at")
         v = (p.get("metrics") or {}).get("views")

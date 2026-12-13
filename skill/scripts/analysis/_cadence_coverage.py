@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from analysis._metrics import (
+    _has_publication_date,
     _is_finite_number,
     _is_nonnegative_int,
     collection_status_counts,
@@ -109,10 +110,10 @@ def _empty_cadence_summary(total: int) -> Dict[str, Any]:
         "monthly_distribution": {},
         "seasonal_intensity": None,
         "break_month_share": None,
-        "seasonal_note": "有效内容均无 published_at,无法计算季节性/学期指标",
+        "seasonal_note": "有效内容的发布日期均未知，无法计算季节性指标。",
         "interval_unit": "hours",
         "time_precision": {"datetime": 0, "date_only": 0, "unknown": total},
-        "note": "有效内容均无 published_at,无法计算基于时间的节奏指标",
+        "note": "有效内容的发布日期均未知，不计算发布频率或间隔。",
     }
 
 
@@ -161,40 +162,42 @@ def _compute_monthly_seasonality(
 
 
 def compute_cadence(valid: List[Dict[str, Any]]) -> Dict[str, Any]:
-    dates = [p["published_at"] for p in valid if p["published_at"] is not None]
     total = len(valid)
-    if not dates:
+    dated = [p for p in valid if _has_publication_date(p)]
+    if not dated:
         return _empty_cadence_summary(total)
 
-    date_only_count = sum(
-        1 for p in valid
-        if p.get("published_at") is not None and p.get("published_at_precision") == "date"
-    )
-    datetime_count = sum(
-        1 for p in valid
-        if p.get("published_at") is not None and p.get("published_at_precision") == "datetime"
-    )
+    dates = [p["published_at"] for p in dated]
+    exact = [p["published_at"] for p in dated if p["published_at_precision"] == "datetime"]
+    date_only_count = len(dates) - len(exact)
+    unknown_count = total - len(dates)
+    notes = []
+    if date_only_count:
+        notes.append(f"{date_only_count} 条仅有日期精度，未计入具体时段分布。")
+    if unknown_count:
+        notes.append(f"{unknown_count} 条发布时间未知，未计入时间范围和发布节奏。")
+    if len(exact) != total:
+        notes.append("无法确定相邻发布时间，不计算精确间隔或最长断更。")
     min_d, max_d = min(dates), max(dates)
     coverage_weeks = max(math.ceil((max_d - min_d).days / 7), 1)
     coverage_days = len({(d.year, d.month, d.day) for d in dates})
     weekly_avg = len(dates) / coverage_weeks if coverage_weeks else None
 
-    sorted_dates = sorted(dates)
+    # Missing times can fall between two observed posts: never bridge the gap.
+    sorted_dates = sorted(exact) if len(exact) == total else []
     gaps = [
         (sorted_dates[i] - sorted_dates[i - 1]).total_seconds() / 3600.0
         for i in range(1, len(sorted_dates))
     ]
-    median_gap = None if date_only_count or not gaps else percentile(sorted(gaps), 0.5)
-    longest_gap = None if date_only_count or not gaps else max(gaps)
+    median_gap = percentile(sorted(gaps), 0.5) if gaps else None
+    longest_gap = max(gaps) if gaps else None
 
     wd = {str(i): 0 for i in range(7)}
     for d in dates:
         wd[str(d.weekday())] += 1
     hr = {str(i): 0 for i in range(24)}
-    for p in valid:
-        d = p.get("published_at")
-        if d is not None and p.get("published_at_precision") == "datetime":
-            hr[str(d.hour)] += 1
+    for d in exact:
+        hr[str(d.hour)] += 1
 
     wd_count = sum(v for k, v in wd.items() if int(k) < 5)
     we_count = sum(v for k, v in wd.items() if int(k) >= 5)
@@ -224,15 +227,11 @@ def compute_cadence(valid: List[Dict[str, Any]]) -> Dict[str, Any]:
         "seasonal_note": seasonal_note,
         "interval_unit": "hours",
         "time_precision": {
-            "datetime": datetime_count,
+            "datetime": len(exact),
             "date_only": date_only_count,
-            "unknown": total - len(dates),
+            "unknown": unknown_count,
         },
-        "note": (
-            f"{date_only_count} 条仅有日期精度，未计入具体时段分布。"
-            if date_only_count
-            else None
-        ),
+        "note": "".join(notes) or None,
     }
 
 
@@ -577,7 +576,7 @@ def _build_sample_boundary(
     requested_is_derived = requested is None
     if requested_is_derived:
         requested = collected
-    dated_posts = [post for post in valid if post["published_at"]]
+    dated_posts = [post for post in valid if _has_publication_date(post)]
     min_post = min(dated_posts, key=lambda post: post["published_at"]) if dated_posts else None
     max_post = max(dated_posts, key=lambda post: post["published_at"]) if dated_posts else None
     return {

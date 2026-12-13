@@ -429,8 +429,8 @@ def build_publish_cadence(analysis) -> tuple[str, str]:
             html += '<p class="note">发布时段分布（24 小时）</p>' + hour_svg
         total_hr = sum(int(v) for v in hr.values())
         if total_hr:
-            ranked = sorted(((int(k), int(v)) for k, v in hr.items()), key=lambda x: -x[1])
-            top = ranked[:3]
+            observed = ((int(k), int(v)) for k, v in hr.items() if int(v) > 0)
+            top = sorted(observed, key=lambda item: (-item[1], item[0]))[:3]
             # 白天(6-22) / 深夜(22-6) 占比，作为可解释提示
             daytime = sum(int(v) for k, v in hr.items() if 6 <= int(k) < 22)
             nighttime = total_hr - daytime
