@@ -1,6 +1,5 @@
-# Project Skill routing
-
-The shipped analysis Skill lives in [skill/](../skill/SKILL.md). Development Skills live in [skill/claude-code-skills/](../skill/claude-code-skills/). A fresh checkout exposes each through a relative link in `.codex/skills/`. Other clients can read these sources or add their own ignored aliases under `.agents/skills/` or `.claude/skills/`.
+# Project skills
+Use [skill/](../skill/SKILL.md) for analysis and [development skills](../skill/claude-code-skills/) for maintenance. .codex/skills/ links to these sources. Other client aliases are local and ignored.
 
 | Skill | Use here for |
 |---|---|
@@ -10,6 +9,4 @@ The shipped analysis Skill lives in [skill/](../skill/SKILL.md). Development Ski
 | `social-media-analysis` | Platform adapters (Bilibili/Douyin/Weibo/Xiaohongshu), content classification, business insights, taxonomy drafts, immutable analysis workspaces |
 | `web-scraping` | Public web scraping, collection adapters, Cookie handling, URL allowlist/canonicalization, browser fallback, rate limiting, retry strategies |
 
-## Distribution
-
-Use the [repository packaging checklist](../docs/guides/deployment-package-checklist.md) for the released `.skill` archive. Commit `d689457` introduced aliases for `github-release` and `python-pypi-package-builder` targeting local installations under `.agents/skills/`. Their source was never tracked in this repository. Version 0.9.8 removed those checkout aliases; developers may continue using their own installations.
+Follow the [packaging checklist](../docs/guides/deployment-package-checklist.md). github-release and python-pypi-package-builder are optional local installations, absent from checkouts since 0.9.8.
