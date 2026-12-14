@@ -141,7 +141,7 @@ def _compute_monthly_seasonality(
     if len(month_counts) >= 2:
         mean_m = sum(month_counts) / len(month_counts)
         if mean_m > 0:
-            var = sum((x - mean_m) ** 2 for x in month_counts) / len(month_counts)
+            var = sum((x - mean_m) ** 2 for x in month_counts) / (len(month_counts) - 1)
             seasonal_intensity = rnd(math.sqrt(var) / mean_m, 4)
 
     break_count = sum(

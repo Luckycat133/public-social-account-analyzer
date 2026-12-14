@@ -6,6 +6,8 @@ import importlib
 import hashlib
 import json
 import os
+import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -1900,6 +1902,70 @@ def test_pipeline_preserves_collection_date_window_in_all_task_outputs(tmp_path)
     assert analysis_payload["meta"]["date_to"] == task["date_to"]
     assert "2026-01-01T00:00:00+08:00" in markdown
     assert "2026-01-31T23:59:59+08:00" in markdown
+
+
+@pytest.mark.parametrize(
+    ("monthly", "intensity", "note_fragment", "index_sample"),
+    [
+        pytest.param(
+            {"2026-01": 1, "2026-02": 6}, 1.0102, "发布高度集中", False,
+            id="strong-across-two-months",
+        ),
+        pytest.param(
+            {"2025-12": 1, "2026-01": 0, "2026-02": 1}, 0.866, "中等季节性波动", False,
+            id="zero-month-across-year-boundary",
+        ),
+        pytest.param(
+            {"2026-01": 2, "2026-02": 2}, 0.0, "季节性不明显", False,
+            id="uniform-two-months",
+        ),
+        pytest.param({"2026-01": 3}, None, None, False, id="single-month-no-variation"),
+        pytest.param(
+            {"2026-01": 1, "2026-02": 6}, None, None, True,
+            id="nonexhaustive-index-hides-seasonality",
+        ),
+    ],
+)
+def test_cli_uses_sample_sd_for_monthly_seasonality(
+    tmp_path, monthly, intensity, note_fragment, index_sample
+):
+    posts = [
+        {
+            **_sample_post(str(month_index * 100 + post_index)),
+            "published_at": (
+                f"{month}-15" if post_index == 0
+                else f"{month}-15T08:{post_index:02d}:00+08:00"
+            ),
+        }
+        for month_index, (month, count) in enumerate(monthly.items(), 1)
+        for post_index in range(count)
+    ]
+    task = {"requested_limit": len(posts)}
+    if index_sample:
+        task.update(collection_source="douyin_search_index", evidence_is_exhaustive=False)
+    collection, _ = _collection(tmp_path, posts=posts, task_overrides=task)
+    output = tmp_path / "seasonality"
+    cli = Path(__file__).resolve().parents[1] / "skill" / "scripts" / "run_pipeline.py"
+
+    result = subprocess.run(
+        [sys.executable, "-B", str(cli), "--input", str(collection), "--output", str(output)],
+        capture_output=True, text=True, check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (output / ".complete").is_file()
+    payload = json.loads((output / "analysis.json").read_text(encoding="utf-8"))
+    cadence = payload["publish_cadence"]
+    assert cadence["monthly_distribution"] == monthly
+    assert cadence["time_precision"]["date_only"] == sum(count > 0 for count in monthly.values())
+    assert cadence["cadence_inference_allowed"] is False
+    assert cadence["scope"] == ("index_sample" if index_sample else "latest_n_sample")
+    assert cadence["seasonal_intensity"] == intensity
+    note = cadence["seasonal_note"]
+    if note_fragment is None:
+        assert note is None
+    else:
+        assert note_fragment in note
 
 
 def test_limited_upstream_commits_partial_analysis(tmp_path):
