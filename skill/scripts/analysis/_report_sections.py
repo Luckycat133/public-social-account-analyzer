@@ -544,7 +544,8 @@ def build_decision_summary(analysis) -> tuple[str, str]:
         if isinstance(analysis.get("metric_summary"), dict)
         else {}
     )
-    main_metric = meta.get("main_sort_metric")
+    sort_metric = meta.get("main_sort_metric")
+    main_metric = sort_metric
     if not isinstance(metric_summary.get(main_metric), dict):
         main_metric = "views" if isinstance(metric_summary.get("views"), dict) else None
     if main_metric is None:
@@ -575,9 +576,21 @@ def build_decision_summary(analysis) -> tuple[str, str]:
             )
         evidence_md: object = f"analysis.json · metric_summary.{main_metric}"
         evidence_html: object = evidence_md
-        high = analysis.get("high_performance")
-        if isinstance(high, list) and high and isinstance(high[0], dict):
-            top = high[0]
+        # The primary performance list may rank engagement while this row
+        # displays reach. Select evidence on the same metric as the peak.
+        high = analysis.get("high_performance") if main_metric == sort_metric else None
+        if main_metric == "views" and main_metric != sort_metric:
+            axes = analysis.get("performance_axes")
+            reach = axes.get("reach") if isinstance(axes, dict) else None
+            if isinstance(reach, dict) and reach.get("main_metric") == "views":
+                high = reach.get("high")
+        top = high[0] if isinstance(high, list) and high else None
+        if (
+            isinstance(top, dict)
+            and top.get("main_metric", main_metric) == main_metric
+            and top.get("value") is not None
+            and top.get("value") == metric_stats.get("maximum")
+        ):
             reference_md, reference_html = _performance_reference(
                 top,
                 meta.get("platform"),
