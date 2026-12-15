@@ -22,7 +22,7 @@ import re
 import sys
 import math
 from dataclasses import dataclass
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from typing import Any, Optional
 
 from immutable_workspace import WorkspaceError, reject_sealed_workspace
@@ -181,18 +181,24 @@ def parse_time(raw: Any, *, reference_year: int | None = None) -> Optional[datet
     "YYYY-MM-DD"、"YYYY年M月D日"、"M月D日"（优先取参考年）。
     不可解析 → None。
     """
+    return _parse_time_with_precision(raw, reference_year=reference_year)[0]
+
+
+def _parse_time_with_precision(
+    raw: Any, *, reference_year: int | None = None
+) -> tuple[Optional[datetime], str]:
     if raw is None:
-        return None
+        return None, "unknown"
     if isinstance(raw, (int, float)):
         # 数值视为 Unix 秒级时间戳（容错）。
         try:
-            return datetime.fromtimestamp(int(raw), tz=CST)
+            return datetime.fromtimestamp(int(raw), tz=CST), "datetime"
         except (ValueError, OverflowError, OSError):
-            return None
+            return None, "unknown"
 
     s = str(raw).strip()
     if not s:
-        return None
+        return None, "unknown"
 
     # 1) ISO 8601 —— 先规范化 "Z" 后缀。
     candidate = s
@@ -202,7 +208,13 @@ def parse_time(raw: Any, *, reference_year: int | None = None) -> Optional[datet
         dt = datetime.fromisoformat(candidate)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=CST)
-        return dt
+        # fromisoformat also pads date-only ISO input to midnight. Check
+        # the input format, not whether the resulting hour happens to be zero.
+        try:
+            date.fromisoformat(candidate)
+        except ValueError:
+            return dt, "datetime"
+        return dt, "date"
     except ValueError:
         pass
 
@@ -215,7 +227,7 @@ def parse_time(raw: Any, *, reference_year: int | None = None) -> Optional[datet
             return datetime(
                 int(m.group(1)), int(m.group(2)), int(m.group(3)),
                 int(m.group(4)), int(m.group(5)), int(m.group(6)), tzinfo=CST,
-            )
+            ), "datetime"
         except ValueError:
             pass
 
@@ -226,7 +238,7 @@ def parse_time(raw: Any, *, reference_year: int | None = None) -> Optional[datet
             return datetime(
                 int(m.group(1)), int(m.group(2)), int(m.group(3)),
                 tzinfo=CST,
-            )
+            ), "date"
         except ValueError:
             pass
 
@@ -236,7 +248,7 @@ def parse_time(raw: Any, *, reference_year: int | None = None) -> Optional[datet
         try:
             return datetime(
                 int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=CST
-            )
+            ), "date"
         except ValueError:
             pass
 
@@ -247,11 +259,11 @@ def parse_time(raw: Any, *, reference_year: int | None = None) -> Optional[datet
             ref_year = reference_year or datetime.now(CST).year
             return datetime(
                 ref_year, int(m.group(1)), int(m.group(2)), tzinfo=CST
-            )
+            ), "date"
         except ValueError:
             pass
 
-    return None
+    return None, "unknown"
 
 
 # ---------------------------------------------------------------------------
@@ -365,7 +377,9 @@ def _normalize_post_record(
     post_id = raw.get("post_id")
 
     raw_published = raw.get("published_at")
-    published = parse_time(raw_published, reference_year=published_reference_year)
+    published, inferred_precision = _parse_time_with_precision(
+        raw_published, reference_year=published_reference_year,
+    )
     # 字段出现但无法解析 → 记录结构化错误（缺失/空值不算失败）。
     if raw_published is not None and str(raw_published).strip() != "" and published is None:
         log_parse_error("published_at", raw_published)
@@ -404,10 +418,7 @@ def _normalize_post_record(
         platform_metrics = {}
     precision = platform_metrics.get("published_at_precision")
     if precision not in ("datetime", "date", "unknown"):
-        if isinstance(raw_published, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_published.strip()):
-            precision = "date"
-        else:
-            precision = "datetime" if published is not None else "unknown"
+        precision = inferred_precision
 
     def optional_bool(key: str, default: bool) -> bool:
         value = platform_metrics.get(key)
