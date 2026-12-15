@@ -300,6 +300,29 @@ def render_in_memory(
         _RENDER_STATE.reset(token)
 
 
+def _check_legacy_report_profile(profile, analysis):
+    """Reject a known cross-account source mix without guessing legacy identities."""
+    if not isinstance(profile, dict) or not isinstance(analysis, dict):
+        return
+    meta = analysis.get("meta")
+    platform = profile.get("platform")
+    if not isinstance(meta, dict) or not isinstance(platform, str) or meta.get("platform") != platform:
+        return
+    names = [
+        canonical_profile_url(platform, entry.get("profile_url"))
+        for entry in (profile, meta)
+    ]
+    if any(name is None for name in names):
+        return
+    if platform == "weibo" and not all(name.startswith("https://weibo.com/u/") for name in names):
+        # A vanity homepage and a numeric UID may identify the same account.
+        return
+    if platform in ("bilibili", "weibo"):
+        names = [name.rsplit("/", 1)[-1].lstrip("0") or "0" for name in names]
+    if names[0] != names[1]:
+        raise RenderError("profile source does not match the account in analysis.json")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="渲染公开社媒账号分析报告的 Markdown 与 HTML。")
@@ -339,6 +362,7 @@ def main(argv=None) -> int:
         analysis = json.loads(
             (input_dir / "analysis.json").read_text(encoding="utf-8")
         )
+        _check_legacy_report_profile(profile, analysis)
         with (input_dir / "normalized-posts.csv").open(
             encoding="utf-8", newline=""
         ) as handle:

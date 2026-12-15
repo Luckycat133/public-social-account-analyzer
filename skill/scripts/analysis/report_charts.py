@@ -44,6 +44,9 @@ def svg_timeline_scatter(posts: list, width: int = 600, height: int = 240) -> st
     for p in posts:
         if not isinstance(p, dict):
             continue
+        # A date-only value may be stored as midnight; it is not a measured time.
+        if p.get("published_at_precision") == "date":
+            continue
         pa = p.get("published_at")
         v = (p.get("metrics") or {}).get("views")
         if not pa or v is None:

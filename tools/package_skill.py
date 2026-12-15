@@ -41,4 +41,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    package_skill(Path(__file__).resolve().parents[1] / "skill", args.output)
+    root = Path(__file__).resolve().parents[1] / "skill"
+    # The project CLI builds an installable distribution, not a generic fixture.
+    required = (
+        "SKILL.md",
+        "VERSION",
+        "scripts/collect.py",
+        "scripts/run_pipeline.py",
+        "scripts/analysis/analyze.py",
+        "scripts/analysis/normalize.py",
+        "scripts/analysis/render_report.py",
+        "assets/report-template.html",
+    )
+    missing = [path for path in required if not (root / path).is_file()]
+    if missing:
+        parser.error("missing required distribution files: " + ", ".join(missing))
+    package_skill(root, args.output)
