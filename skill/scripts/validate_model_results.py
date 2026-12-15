@@ -12,6 +12,7 @@ import re
 from typing import Any
 
 from analysis import analyze
+from csv_contract import normalize_hashtags
 from immutable_workspace import (
     ANALYSIS_ARTIFACTS, COMPLETE_NAME, FORMAT, MANIFEST_NAME,
     VerifiedWorkspaceReader, WorkspaceError,
@@ -457,7 +458,11 @@ def _collection_aware_posts(
                 "platform_metrics", "collected_at",
             ):
                 if field in source:
-                    value[field] = source[field]
+                    raw = source[field]
+                    # Match the pipeline's legacy tag parsing before exact evidence lookup.
+                    if field == "hashtags" and isinstance(raw, str):
+                        raw = normalize_hashtags(raw)
+                    value[field] = raw
         merged.append(value)
     return merged
 

@@ -36,8 +36,8 @@ def test_enum_alignment():
     assert analyze._TAX_HOOK is tax_hook
 
 
-def _make_draft(tmp_path, kind):
-    source, digest = _collection(tmp_path)
+def _make_draft(tmp_path, kind, *, collection=None):
+    source, digest = _collection(tmp_path) if collection is None else collection
     taxonomy = tmp_path / "taxonomy.json"
     taxonomy.write_bytes(_classification_payload())
     business = tmp_path / "business.json"
@@ -241,6 +241,36 @@ def _formal_preflight(source, workspace, business):
         "--classification-results", str(workspace / "taxonomy.json"),
         "--with-business-insights", "--business-insight-results", str(business),
     ], capture_output=True, text=True, check=False)
+
+
+@pytest.mark.parametrize("raw, excerpt, expected", [
+    ("前排|内容分析", "内容分析", 0),
+    (" #前排 ; #内容分析 ", "内容分析", 0),
+    ("前排|内容分析", "内容", 2),
+    ("前排|内容分析", "前排|内容分析", 2),
+    (["前排|内容分析"], "前排|内容分析", 0),
+    (["前排|内容分析"], "内容分析", 2),
+], ids=["pipe", "trim-hash", "substring", "joined", "literal-pipe", "inside-literal"])
+def test_business_hashtag_evidence_matches_pipeline(tmp_path, raw, excerpt, expected):
+    posts = _posts()
+    posts[0]["hashtags"] = raw
+    collection = _other_collection(tmp_path, posts=posts, task_overrides={"requested_limit": len(posts)})
+    analysis, source, result = _make_draft(tmp_path, "business", collection=collection)
+    payload = json.loads(result.read_bytes())
+    payload["topic_ideas"][0]["evidence"] = [
+        {"post_id": "01", "source_field": "hashtags", "excerpt": excerpt},
+    ]
+    result.write_text(json.dumps(payload), encoding="utf-8")
+    before = _tree_snapshot(tmp_path)
+    formal = _formal_preflight(source, tmp_path, result)
+    implicit = _lint(analysis, result, None)
+    code, report = _lint(analysis, result, source)
+    assert _tree_snapshot(tmp_path) == before
+    assert formal.returncode == implicit[0] == expected
+    assert code == expected, report
+    if expected:
+        assert "not source-bound" in formal.stderr
+        assert any("not source-bound" in error for error in report["errors"])
 
 
 def _next_business_source(tmp_path):
