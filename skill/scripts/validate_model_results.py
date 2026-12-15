@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -11,6 +12,11 @@ import re
 from typing import Any
 
 from analysis import analyze
+from immutable_workspace import (
+    ANALYSIS_ARTIFACTS, COMPLETE_NAME, FORMAT, MANIFEST_NAME,
+    VerifiedWorkspaceReader, WorkspaceError,
+)
+from run_pipeline import COLLECTION_ARTIFACTS
 from task_contract import TAX_FORMAT, TAX_FUNNEL, TAX_HOOK
 
 
@@ -270,20 +276,175 @@ def collect_business_errors(
     return errors
 
 
-def _load_jsonl(path: Path) -> list[dict[str, Any]]:
+def _parse_jsonl(text: str, label: str) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for number, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
             continue
         value = json.loads(line)
         if not isinstance(value, dict):
-            raise ValueError(f"{path}:{number} must be a JSON object")
+            raise ValueError(f"{label}:{number} must be a JSON object")
         records.append(value)
     return records
 
 
-def _collection_aware_posts(collection: str, analysis_posts: list[dict]) -> list[dict]:
-    source_posts = _load_jsonl(Path(collection) / "source" / "posts.jsonl")
+class _CollectionBindingError(ValueError):
+    """A selected collection cannot be matched to the sealed draft."""
+
+
+_PROVENANCE_PATH = "source/collection-provenance.json"
+_COLLECTION_TASK_PATH = "source/collection-task.json"
+_DIGEST_KEY = "collection_commit_sha256"
+_BUSINESS_CONTEXT_PATH = "business-context.json"
+_CLASSIFICATION_PATH = "source/classification-results.json"
+_CLASSIFICATION_DIGEST_KEY = "classification_results_sha256"
+
+
+def _has_artifact(directory: Path, *names: str) -> bool:
+    for name in names:
+        try:
+            (directory / name).lstat()
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
+def _draft_requires_verification(draft: Path, *, business: bool) -> bool:
+    # A copy interrupted after any of these landed is not a legacy export.
+    traces = (COMPLETE_NAME, MANIFEST_NAME, _PROVENANCE_PATH, _COLLECTION_TASK_PATH)
+    if _has_artifact(draft, *traces):
+        return True
+    source_claims = ("task.json", _BUSINESS_CONTEXT_PATH) if business else ("task.json",)
+    for name in source_claims:
+        if not _has_artifact(draft, name):
+            continue
+        try:
+            metadata = _load(str(draft / name))
+        except ValueError:
+            continue
+        if isinstance(metadata, dict) and _DIGEST_KEY in metadata:
+            return True
+    return False
+
+
+def _read_draft_object(reader: VerifiedWorkspaceReader, name: str) -> dict[str, Any]:
+    try:
+        value = json.loads(reader.read(name).payload)
+    except ValueError as exc:
+        raise _CollectionBindingError("collection: sealed draft metadata is invalid") from exc
+    if not isinstance(value, dict):
+        raise _CollectionBindingError("collection: sealed draft metadata is invalid")
+    return value
+
+
+def _draft_collection_digest(
+    provenance: dict[str, Any], task: dict[str, Any],
+) -> str | None:
+    bindings: set[str] = set()
+    for source in (provenance, task):
+        if _DIGEST_KEY not in source:
+            continue
+        digest = source[_DIGEST_KEY]
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise _CollectionBindingError("collection: sealed draft has an invalid source binding")
+        bindings.add(digest)
+    if len(bindings) > 1:
+        raise _CollectionBindingError("collection: sealed draft source bindings disagree")
+    if not bindings and (
+        provenance.get("source_format") == FORMAT and "source_manifest_artifacts" in provenance
+    ):
+        raise _CollectionBindingError("collection: sealed draft is missing its source binding")
+    # A complete old draft may carry only one binding, or neither.
+    return next(iter(bindings), None)
+
+
+def _load_business_context(analysis_path: Path) -> dict[str, Any]:
+    context_path = analysis_path.with_name(_BUSINESS_CONTEXT_PATH)
+    if context_path.is_file():
+        value = _load(str(context_path))
+        if isinstance(value, dict):
+            return value
+    return {}
+
+
+def _verified_business_context(
+    reader: VerifiedWorkspaceReader,
+    paths: set[str],
+    analysis: dict[str, Any],
+    context: dict[str, Any],
+    collection_digest: str | None,
+) -> dict[str, Any]:
+    if _DIGEST_KEY in context and (
+        collection_digest is None or context[_DIGEST_KEY] != collection_digest
+    ):
+        raise _CollectionBindingError(
+            "collection: business-context.json collection_commit_sha256 disagrees with sealed source"
+        )
+    if collection_digest is None:
+        return context
+    if (
+        _CLASSIFICATION_PATH not in paths
+        or analysis.get("classification_status") != "completed"
+    ):
+        raise _CollectionBindingError(
+            "collection: business results require completed classification and its sealed input"
+        )
+
+    # Like the delivery pipeline, use the exact taxonomy source bytes, not a
+    # digest repeated by the prompt context or the supplied model result.
+    classification = reader.read(_CLASSIFICATION_PATH).payload
+    classification_digest = hashlib.sha256(classification).hexdigest()
+    if (
+        _CLASSIFICATION_DIGEST_KEY in context
+        and context[_CLASSIFICATION_DIGEST_KEY] != classification_digest
+    ):
+        raise _CollectionBindingError(
+            "collection: business-context.json classification_results_sha256 disagrees with sealed input"
+        )
+    return {
+        **context,
+        _DIGEST_KEY: collection_digest,
+        _CLASSIFICATION_DIGEST_KEY: classification_digest,
+    }
+
+
+def _load_collection_draft(
+    analysis_path: Path, *, business: bool,
+) -> tuple[dict[str, Any], dict[str, Any], str | None]:
+    draft = analysis_path.parent
+    if not _draft_requires_verification(draft, business=business):
+        return _load(str(analysis_path)), _load_business_context(analysis_path), None
+    if analysis_path.name != "analysis.json":
+        raise _CollectionBindingError("collection: use the sealed draft's analysis.json")
+    with VerifiedWorkspaceReader.open(str(draft), allowed_artifacts=ANALYSIS_ARTIFACTS) as reader:
+        paths = {item["path"] for item in reader.manifest["artifacts"]}
+
+        def optional(name: str) -> dict[str, Any]:
+            return _read_draft_object(reader, name) if name in paths else {}
+
+        analysis = _read_draft_object(reader, "analysis.json")
+        context = optional(_BUSINESS_CONTEXT_PATH)
+        digest = _draft_collection_digest(optional(_PROVENANCE_PATH), optional("task.json"))
+        if business:
+            context = _verified_business_context(reader, paths, analysis, context, digest)
+        return analysis, context, digest
+
+
+def _collection_aware_posts(
+    collection: str, analysis_posts: list[dict], expected_digest: str | None,
+) -> list[dict]:
+    source_path = "source/posts.jsonl"
+    if expected_digest is None and not _has_artifact(
+        Path(collection), COMPLETE_NAME, MANIFEST_NAME,
+    ):
+        legacy_path = Path(collection) / source_path
+        source_posts = _parse_jsonl(legacy_path.read_text(encoding="utf-8"), str(legacy_path))
+    else:
+        with VerifiedWorkspaceReader.open(collection, allowed_artifacts=COLLECTION_ARTIFACTS) as reader:
+            if expected_digest is not None and reader.source_digest != expected_digest:
+                raise _CollectionBindingError("collection: selected workspace does not match the draft source")
+            source_posts = _parse_jsonl(reader.read(source_path).payload.decode("utf-8"), source_path)
     source_by_id = {str(post.get("post_id")): post for post in source_posts}
     merged: list[dict] = []
     for analyzed in analysis_posts:
@@ -312,11 +473,28 @@ def main() -> int:
     group.add_argument("--taxonomy", help="taxonomy result JSON")
     group.add_argument("--business", help="business result JSON")
     args = parser.parse_args()
-    analysis = _load(args.analysis)
+    analysis_path = Path(args.analysis)
+    expected_digest = None
+    if args.collection or args.business:
+        try:
+            analysis, context, expected_digest = _load_collection_draft(
+                analysis_path, business=bool(args.business),
+            )
+            posts = analysis.get("posts", [])
+            if args.collection:
+                posts = _collection_aware_posts(args.collection, posts, expected_digest)
+        except (WorkspaceError, OSError):
+            print(json.dumps({"valid": False, "error_count": 1,
+                              "errors": ["collection: could not verify the draft or selected workspace"]}))
+            return 2
+        except _CollectionBindingError as exc:
+            print(json.dumps({"valid": False, "error_count": 1, "errors": [str(exc)]}))
+            return 2
+    else:
+        analysis = _load(args.analysis)
+        context = _load_business_context(analysis_path)
+        posts = analysis.get("posts", [])
     results = _load(args.taxonomy or args.business)
-    posts = analysis.get("posts", [])
-    if args.collection:
-        posts = _collection_aware_posts(args.collection, posts)
     high_ids = {
         str(item.get("post_id"))
         for item in analysis.get("high_performance", [])
@@ -327,24 +505,16 @@ def main() -> int:
         for item in analysis.get("low_performance", [])
         if isinstance(item, dict)
     }
-    context: dict[str, Any] = {}
-    context_path = Path(args.analysis).with_name("business-context.json")
-    if context_path.is_file():
-        loaded_context = _load(str(context_path))
-        if isinstance(loaded_context, dict):
-            context = loaded_context
     errors = (
         collect_taxonomy_errors(posts, results)
         if args.taxonomy
         else collect_business_errors(
             results,
-            posts=posts if args.collection else None,
+            posts=posts if args.collection or expected_digest is not None else None,
             high_ids=high_ids,
             low_ids=low_ids,
-            expected_collection_digest=context.get("collection_commit_sha256"),
-            expected_classification_digest=context.get(
-                "classification_results_sha256"
-            ),
+            expected_collection_digest=context.get(_DIGEST_KEY),
+            expected_classification_digest=context.get(_CLASSIFICATION_DIGEST_KEY),
         )
     )
     print(json.dumps({"valid": not errors, "error_count": len(errors), "errors": errors}, ensure_ascii=False, indent=2))
