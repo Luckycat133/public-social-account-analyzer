@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from analysis._metrics import (
     _is_finite_number,
     _is_nonnegative_int,
+    _known_published_at,
     collection_status_counts,
     format_published_at_for_boundary,
 )
@@ -109,10 +110,10 @@ def _empty_cadence_summary(total: int) -> Dict[str, Any]:
         "monthly_distribution": {},
         "seasonal_intensity": None,
         "break_month_share": None,
-        "seasonal_note": "有效内容均无 published_at,无法计算季节性/学期指标",
+        "seasonal_note": "有效内容均无可确认的发布日期，无法计算季节性/学期指标",
         "interval_unit": "hours",
         "time_precision": {"datetime": 0, "date_only": 0, "unknown": total},
-        "note": "有效内容均无 published_at,无法计算基于时间的节奏指标",
+        "note": "有效内容均无可确认的发布日期，无法计算基于时间的节奏指标",
     }
 
 
@@ -161,19 +162,14 @@ def _compute_monthly_seasonality(
 
 
 def compute_cadence(valid: List[Dict[str, Any]]) -> Dict[str, Any]:
-    dates = [p["published_at"] for p in valid if p["published_at"] is not None]
+    dated_posts = [post for post in valid if _known_published_at(post) is not None]
+    dates = [post["published_at"] for post in dated_posts]
     total = len(valid)
     if not dates:
         return _empty_cadence_summary(total)
 
-    date_only_count = sum(
-        1 for p in valid
-        if p.get("published_at") is not None and p.get("published_at_precision") == "date"
-    )
-    datetime_count = sum(
-        1 for p in valid
-        if p.get("published_at") is not None and p.get("published_at_precision") == "datetime"
-    )
+    date_only_count = sum(p.get("published_at_precision") == "date" for p in dated_posts)
+    datetime_count = sum(p.get("published_at_precision") == "datetime" for p in dated_posts)
     min_d, max_d = min(dates), max(dates)
     coverage_weeks = max(math.ceil((max_d - min_d).days / 7), 1)
     coverage_days = len({(d.year, d.month, d.day) for d in dates})
@@ -191,10 +187,9 @@ def compute_cadence(valid: List[Dict[str, Any]]) -> Dict[str, Any]:
     for d in dates:
         wd[str(d.weekday())] += 1
     hr = {str(i): 0 for i in range(24)}
-    for p in valid:
-        d = p.get("published_at")
-        if d is not None and p.get("published_at_precision") == "datetime":
-            hr[str(d.hour)] += 1
+    for post in dated_posts:
+        if post.get("published_at_precision") == "datetime":
+            hr[str(post["published_at"].hour)] += 1
 
     wd_count = sum(v for k, v in wd.items() if int(k) < 5)
     we_count = sum(v for k, v in wd.items() if int(k) >= 5)
@@ -577,7 +572,7 @@ def _build_sample_boundary(
     requested_is_derived = requested is None
     if requested_is_derived:
         requested = collected
-    dated_posts = [post for post in valid if post["published_at"]]
+    dated_posts = [post for post in valid if _known_published_at(post) is not None]
     min_post = min(dated_posts, key=lambda post: post["published_at"]) if dated_posts else None
     max_post = max(dated_posts, key=lambda post: post["published_at"]) if dated_posts else None
     return {

@@ -1643,6 +1643,114 @@ def test_explicit_date_window_is_labeled_even_when_collection_is_incomplete():
     assert cadence["cadence_inference_allowed"] is False
 
 
+def _publication_precision_analysis(samples, **window):
+    raw = []
+    for post_id, timestamp, precision in samples:
+        post = _sample_post(post_id)
+        post["published_at"] = timestamp
+        post["platform_metrics"] = {"published_at_precision": precision}
+        raw.append(post)
+    profile = _sample_profile()
+    original = "".join(json.dumps(post) + "\n" for post in raw)
+    normalized = normalize.normalize_in_memory(profile, original)
+    result = analyze.analyze_in_memory(
+        profile,
+        normalized.rows,
+        {"task_id": "publication-precision-cadence", "platform": "douyin", **window},
+    )
+    return normalized, result.analysis
+
+
+def test_nonempty_unknown_publication_does_not_create_reporting_days_or_weekends():
+    from analysis._report_sections import build_publish_cadence
+
+    confirmed = "2026-12-31T22:00:00+08:00"
+    old_guess = "2025-12-28T00:00:00+08:00"
+    recent_guess = "2027-01-24T07:15:00+08:00"
+    normalized, report = _publication_precision_analysis([
+        ("1", confirmed, "datetime"),
+        ("2", "2027-01-02", "date"),
+        ("3", old_guess, "unknown"),
+        ("4", recent_guess, "unknown"),
+    ])
+    cadence = report["publish_cadence"]
+    assert cadence["total_posts"] == 4
+    assert cadence["coverage_days"] == 2
+    assert cadence["coverage_weeks"] == 1
+    assert cadence["weekly_avg"] == 2.0
+    assert cadence["monthly_distribution"] == {"2026-12": 1, "2027-01": 1}
+    assert {day: count for day, count in cadence["weekday_distribution"].items() if count} == {
+        "3": 1, "5": 1,
+    }
+    assert cadence["weekday_weekend"]["weekend_count"] == 1
+    assert cadence["hour_distribution"]["22"] == 1
+    assert sum(cadence["hour_distribution"].values()) == 1
+    assert cadence["median_interval_hours"] is None
+    assert cadence["time_precision"] == {"datetime": 1, "date_only": 1, "unknown": 2}
+    span = report["sample_boundary"]["time_range"]
+    assert span["content_earliest"] == confirmed
+    assert span["content_latest"] == "2027-01-02"
+
+    # They are still real works when no time window is requested.
+    persisted = {post["post_id"]: post for post in report["posts"]}
+    assert set(persisted) == {"1", "2", "3", "4"}
+    assert report["metric_summary"]["views"]["count"] == 4
+    for idx, timestamp in (("3", old_guess), ("4", recent_guess)):
+        stored = next(row for row in normalized.rows if row["post_id"] == idx)
+        assert stored["published_at"] == persisted[idx]["published_at"] == timestamp
+        assert stored["published_at_precision"] == persisted[idx]["published_at_precision"] == "unknown"
+        assert timestamp in normalized.csv_text
+
+    markdown, html = build_publish_cadence(report)
+    assert "| 样本活跃发布日数 | 2 |" in markdown
+    assert "| 样本覆盖周数 | 1 |" in markdown
+    assert "| 样本窗口折算周均 | 2.00 |" in markdown
+    assert "样本覆盖周数" in html
+
+
+@pytest.mark.parametrize("lower, upper", [
+    ("2027-01-02T00:00:00+08:00", None),
+    (None, "2027-01-02T00:00:00+08:00"),
+    ("2027-01-02T00:00:00+08:00", "2027-01-02T00:00:00+08:00"),
+])
+def test_explicit_report_window_keeps_inclusive_known_boundary_only(lower, upper):
+    midnight = "2027-01-02T00:00:00+08:00"
+    _, report = _publication_precision_analysis([
+        ("1", midnight, "datetime"),
+        ("2", "2027-01-02", "date"),
+        ("3", midnight, "unknown"),
+    ], date_from=lower, date_to=upper)
+
+    assert {post["post_id"] for post in report["posts"]} == {"1", "2"}
+    boundary = report["sample_boundary"]
+    assert boundary["collected"] == 3 and boundary["valid"] == 2
+    assert report["publish_cadence"]["hour_distribution"]["0"] == 1
+
+
+def test_report_with_only_unknown_publication_times_has_no_known_date_range():
+    _, report = _publication_precision_analysis([("1", "2027-01-24T00:00:00+08:00", "unknown")])
+    cadence = report["publish_cadence"]
+    assert cadence["total_posts"] == cadence["time_precision"]["unknown"] == 1
+    assert cadence["coverage_days"] == cadence["coverage_weeks"] == 0
+    assert cadence["weekly_avg"] is None
+    assert cadence["monthly_distribution"] == {}
+    assert "无可确认" in cadence["note"]
+    assert report["sample_boundary"]["time_range"]["content_latest"] is None
+    assert report["sample_boundary"]["time_range"]["content_earliest"] is None
+
+
+def test_unknown_compatibility_timestamps_do_not_change_true_hourly_gaps():
+    _, report = _publication_precision_analysis([
+        ("1", "2027-01-01T00:00:00+08:00", "datetime"),
+        ("2", "2027-01-02T12:00:00+08:00", "datetime"),
+        ("3", "2027-01-05T08:00:00+08:00", "unknown"),
+    ])
+    cadence = report["publish_cadence"]
+    assert cadence["median_interval_hours"] == cadence["longest_gap_hours"] == 36.0
+    assert cadence["hour_distribution"]["0"] == cadence["hour_distribution"]["12"] == 1
+    assert sum(cadence["hour_distribution"].values()) == 2
+
+
 def test_monthly_distribution_sort_key_orders_year_and_month_numerically():
     cadence = analyze.compute_cadence(
         [
