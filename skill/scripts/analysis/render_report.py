@@ -384,6 +384,10 @@ def main(argv=None) -> int:
         output_dir.mkdir(parents=True, exist_ok=True)
         md_path = output_dir / "account-analysis-report.md"
         html_path = output_dir / "dashboard.html"
+        # A known-invalid second target must not overwrite the first report.
+        for target in (md_path, html_path):
+            if target.is_dir():
+                raise IsADirectoryError(f"report target is a directory: {target}")
         md_path.write_text(rendered.markdown, encoding="utf-8")
         html_path.write_text(rendered.html, encoding="utf-8")
     except OSError as exc:
