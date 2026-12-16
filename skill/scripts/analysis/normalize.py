@@ -416,7 +416,8 @@ def _normalize_post_record(
         platform_metrics = copy.deepcopy(platform_metrics)
     else:
         platform_metrics = {}
-    precision = platform_metrics.get("published_at_precision")
+    # A restored normalized CSV can carry the original precision as a column.
+    precision = platform_metrics.get("published_at_precision", raw.get("published_at_precision"))
     if precision not in ("datetime", "date", "unknown"):
         precision = inferred_precision
 
