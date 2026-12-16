@@ -108,6 +108,39 @@ def test_build_publish_cadence_includes_hour_distribution():
     assert "<svg" in html
 
 
+def test_timeline_scatter_excludes_unconfirmed_timestamps_from_both_axes():
+    midnight = {
+        "post_id": "confirmed", "published_at": "2026-12-01T00:00:00Z",
+        "published_at_precision": "datetime", "metrics": {"views": 0},
+    }
+    # Older reports have no precision field, but their timestamps remain usable.
+    legacy = {
+        "post_id": "legacy", "published_at": "2026-12-01T12:00:00Z",
+        "metrics": {"views": 20},
+    }
+    unknown = {
+        "post_id": "unknown", "published_at": "2021-01-01T09:00:00Z",
+        "published_at_precision": "unknown", "metrics": {"views": 9000},
+    }
+    date_only = {
+        "post_id": "date", "published_at": "2027-01-01T00:00:00Z",
+        "published_at_precision": "date", "metrics": {"views": 8000},
+    }
+    expected = render_report.svg_timeline_scatter([midnight, legacy])
+    assert "confirmed: views=0" in expected and "legacy: views=20" in expected
+    report = _sample_analysis()
+    report["posts"] = [unknown, midnight, date_only, legacy]
+    _, html = render_report.build_publish_cadence(report)
+    assert expected in html
+
+
+@pytest.mark.parametrize("precision", ["date", "unknown"])
+def test_timeline_scatter_requires_two_usable_points(precision):
+    post = {"published_at": "2026-12-01T00:00:00Z", "metrics": {"views": 10}}
+    unconfirmed = dict(post, published_at="2026-12-02T00:00:00Z", published_at_precision=precision)
+    assert render_report.svg_timeline_scatter([post, unconfirmed]) == ""
+
+
 def test_active_publication_day_label_does_not_imply_calendar_span():
     analysis = _sample_analysis()
 
