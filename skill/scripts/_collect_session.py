@@ -16,6 +16,7 @@ from _collect_cli import (
     _MAX_RESUME_ARTIFACT_BYTES,
     _TASK_PROTECTION_REASONS,
     _WorkspaceReservation,
+    _parse_date,
     _publication_datetime,
     _track_reservation,
 )
@@ -639,14 +640,41 @@ def _canonical_resume_identity(url: str) -> tuple[str, str]:
     return matches[0]
 
 
-def _latest_published_at(posts: list[dict]) -> str | None:
-    """返回既有帖子中最新(published_at 最大)的 ISO 字符串;无法解析则 None。"""
-    best, best_dt = None, None
-    for p in posts:
-        dt = _publication_datetime(p.get("published_at"))
-        if dt is not None and (best_dt is None or dt > best_dt):
-            best_dt, best = dt, p.get("published_at")
-    return best
+_RESUME_ISO_WITH_CLOCK = re.compile(r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}")
+
+
+def _latest_resume_published_at(posts: list[dict], platform: str) -> str | None:
+    """Return the latest trustworthy automatic resume bound in Beijing time."""
+    best: datetime | None = None
+    for post in posts:
+        if post.get("platform") not in (None, "", platform):
+            continue
+        raw = post.get("published_at")
+        if not isinstance(raw, str) or not _RESUME_ISO_WITH_CLOCK.match(raw.strip()):
+            continue
+
+        metrics = post.get("platform_metrics")
+        declared = []
+        csv_precision = post.get("published_at_precision")
+        if csv_precision is not None:  # A blank legacy CSV cell decodes to None.
+            declared.append(csv_precision)
+        if isinstance(metrics, dict) and "published_at_precision" in metrics:
+            # Unlike a blank CSV cell, an explicit null here is a source declaration.
+            declared.append(metrics["published_at_precision"])
+        if declared:
+            if any(precision != "datetime" for precision in declared):
+                continue
+        elif platform not in {"bilibili", "douyin"}:
+            # Older Weibo/Xiaohongshu display dates can look like exact ISO times.
+            continue
+
+        try:
+            moment = _publication_datetime(_parse_date(raw))
+        except OverflowError:
+            continue
+        if moment is not None and (best is None or moment > best):
+            best = moment
+    return best.isoformat() if best is not None else None
 
 
 def _merge_incremental(existing: list[dict], new: list[dict]) -> tuple[list[dict], int]:

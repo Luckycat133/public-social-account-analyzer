@@ -193,13 +193,146 @@ def test_fresh_collection_counts_all_unique_persisted_posts_as_new(
     assert task["collected_count"] == 2
 
 
-def test_latest_published_at():
+def test_latest_resume_published_at_uses_confirmed_clock_and_normalizes_offsets():
     posts = [
-        {"published_at": "2026-07-01T00:00:00+08:00"},
-        {"published_at": "2026-07-20T00:00:00+08:00"},
+        {"published_at": "2027-01-08T00:00:00+08:00"},
+        {"published_at": "2027-01-08T00:00:00Z",
+         "platform_metrics": {"published_at_precision": "datetime"}},
+        {"published_at": "2027-01-22T23:00:00+08:00",
+         "published_at_precision": "unknown",
+         "platform_metrics": {"published_at_precision": "datetime"}},
+        {"published_at": "2027-01-20", "published_at_precision": "datetime"},
+        {"published_at": "2027-01-21T00:00:00+08:00",
+         "platform_metrics": {"published_at_precision": ["datetime"]}},
+        {"published_at": "2027-01-23T00:00:00+08:00", "platform": "weibo"},
+        {"published_at": "0001-01-01T00:00:00+14:00"},
         {"published_at": "bad"},
     ]
-    assert collect._latest_published_at(posts) == "2026-07-20T00:00:00+08:00"
+    assert collect._latest_resume_published_at(posts, "bilibili") == "2027-01-08T08:00:00+08:00"
+
+
+@pytest.mark.parametrize(
+    "platform, expected",
+    [("bilibili", "2027-01-08T00:00:00+08:00"),
+     ("douyin", "2027-01-08T00:00:00+08:00"),
+     ("weibo", None), ("xiaohongshu", None)],
+)
+def test_latest_resume_published_at_keeps_legacy_clock_compatibility_only_when_known(platform, expected):
+    posts = [
+        {"platform": platform, "published_at": "2027-01-08T00:00:00+08:00"},
+        {"platform": platform, "published_at": "2027-01-19T00:00:00+08:00",
+         "published_at_precision": "date"},
+    ]
+    assert collect._latest_resume_published_at(posts, platform) == expected
+    posts[0]["published_at_precision"] = "datetime"
+    assert collect._latest_resume_published_at(posts, platform) == "2027-01-08T00:00:00+08:00"
+
+
+@pytest.mark.parametrize("platform, legacy_precision", [("weibo", "datetime"), ("bilibili", None)])
+def test_latest_resume_published_at_treats_explicit_nested_null_as_untrusted(platform, legacy_precision):
+    record = {
+        "platform": platform,
+        "published_at": "2027-01-20T00:00:00+08:00",
+        "published_at_precision": legacy_precision,
+        "platform_metrics": {"published_at_precision": None},
+    }
+    assert collect._latest_resume_published_at([record], platform) is None
+
+    # Truly missing nested precision still follows each source's fallback rules.
+    record["platform_metrics"].clear()
+    assert collect._latest_resume_published_at([record], platform) == "2027-01-20T00:00:00+08:00"
+
+
+def test_latest_resume_published_at_keeps_blank_legacy_csv_precision_compatible():
+    records = collect._parse_resume_posts(
+        None,
+        b"platform,published_at,published_at_precision\n"
+        b"bilibili,2027-01-20T00:00:00+08:00, \n",
+    )
+    assert records[0]["published_at_precision"] is None
+    assert collect._latest_resume_published_at(records, "bilibili") == "2027-01-20T00:00:00+08:00"
+
+@pytest.mark.parametrize(
+    "exact_time, bounds, expected_range, kept",
+    [
+        ("2027-01-06T12:00:00+08:00", {},
+         ("2027-01-06T12:00:00+08:00", None), {"Inside", "After"}),
+        (None, {}, None, {"Before", "Inside", "After"}),
+        (None, {"date_from": "2027-01-08", "date_to": "2027-01-12"},
+         ("2027-01-08T00:00:00+08:00", "2027-01-12T23:59:59+08:00"), {"Inside"}),
+        (None, {"date_to": "2027-01-12"},
+         (None, "2027-01-12T23:59:59+08:00"), {"Before", "Inside"}),
+        ("2027-01-20T01:00:00+08:00", {"since": "2027-01-08", "date_to": "2027-01-12"},
+         ("2027-01-08T23:59:59+08:00", "2027-01-12T23:59:59+08:00"), {"Inside"}),
+    ],
+    ids=["exact-cursor", "only-uncertain", "manual-window", "manual-upper", "explicit-since"],
+)
+def test_implicit_resume_ignores_weibo_relative_dates_but_preserves_source(
+    monkeypatch, tmp_path, exact_time, bounds, expected_range, kept
+):
+    from datetime import datetime
+    from collectors import weibo
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2027, 1, 20, 10, 15, tzinfo=weibo.BEIJING_TZ)
+
+    monkeypatch.setattr(weibo, "datetime", FixedClock)
+    url = "https://weibo.com/u/900000000000001"
+
+    def row(post_id, raw_date):
+        return weibo._build_post_raw(
+            {"bid": post_id, "text": "离线合成例", "created_at": raw_date, "attitudes_count": 12},
+            "900000000000001",
+        )
+
+    relative = row("OldRelative", "3小时前")
+    assert relative["published_at"] == "2027-01-20T07:15:00+08:00"
+    assert relative["platform_metrics"]["published_at_precision"] == "unknown"
+    original = [relative, row("OldDate", "2027-01-18")]
+    if exact_time:
+        original.append(row("OldExact", exact_time))
+    earlier = row("Before", "2027-01-05T08:00:00+08:00")
+    inside = row("Inside", "2027-01-10T08:00:00+08:00")
+    later = row("After", "2027-01-13T08:00:00+08:00")
+    observed = []
+
+    class OfflineAdapter(FakeAdapter):
+        platform = "weibo"
+
+        def collect_profile(self, url):
+            return {"platform": self.platform, "account_name": "合成例", "field_visibility": {}}
+
+        def collect_post_list(self, url, limit=30, date_range=None):
+            observed.append(date_range)
+            return [earlier, inside, later]
+
+    monkeypatch.setattr(collect, "_load_adapters", lambda **opts: [OfflineAdapter()])
+    monkeypatch.setattr(collect, "_load_platform_cookies", lambda **opts: ({}, {}, None))
+    source, output = tmp_path / "sealed-source", tmp_path / "sealed-output"
+    artifacts = _resume_identity_artifacts(task_platform="weibo", task_profile_url=url)
+    artifacts["source/posts.jsonl"] = "".join(json.dumps(item) + "\n" for item in original)
+    _commit_resume_artifacts(source, artifacts)
+    old_digest = _exact_tree_digest(source)
+
+    assert collect.run(url, out_dir=str(source), resume=True, resume_out=str(output), **bounds) == 0
+    assert observed == [expected_range]
+    assert _exact_tree_digest(source) == old_digest
+    assert (output / ".complete").is_file()
+    task = json.loads((output / "task.json").read_bytes())
+    assert task["incremental"] is True
+    assert task["existing_count"] == len(original)
+    assert task["new_count"] == len(kept)
+    old_by_id = {item["post_id"]: item for item in original}
+    merged = {
+        item["post_id"]: item
+        for item in map(json.loads, (output / "source/posts.jsonl").read_text(encoding="utf-8").splitlines())
+    }
+    assert set(merged) == set(old_by_id) | kept
+    for post_id, item in old_by_id.items():
+        assert merged[post_id]["published_at"] == item["published_at"]
+        assert merged[post_id]["platform_metrics"] == item["platform_metrics"]
 
 
 def test_collection_csv_round_trips_structured_fields_and_nullable_booleans(

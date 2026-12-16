@@ -145,7 +145,7 @@ from _collect_session import (  # noqa: E402
     _comment_parent_is_analysis_eligible,
     _douyin_item_url,
     _enrich_douyin_details,
-    _latest_published_at,
+    _latest_resume_published_at,
     _load_collection_checkpoint,
     _load_committed_resume,
     _load_existing_posts,
@@ -356,8 +356,10 @@ def run(
             print(f"[warn] --resume 指定目录无既有帖子数据,退化为全量采集: {out_dir}", file=sys.stderr)
             resume_mode = False
         else:
-            latest = _latest_published_at(existing_posts)
-            since_iso = explicit_since if since is not None else _parse_date(latest)
+            since_iso = (
+                explicit_since if since is not None
+                else _latest_resume_published_at(existing_posts, resume_platform)
+            )
             if since_iso and (user_from is None or since_iso > user_from):
                 user_from = since_iso
     if user_from and user_to and datetime.fromisoformat(user_from) > datetime.fromisoformat(user_to):
