@@ -3238,3 +3238,26 @@ def test_delivery_summary_accepts_normalized_duplicate_counts(tmp_path):
     assert result.task_status == "PARTIAL"
     assert "NORMALIZATION_PARTIAL" in task["partial_reasons"]
     assert report["sample"]["collected"] == report["sample"]["valid"] == 1
+
+
+@pytest.mark.parametrize("months,exhaustive", [(1, True), (2, True), (3, True), (2, False)])
+def test_pipeline_report_flags_low_month_seasonality_confidence(tmp_path, months, exhaustive):
+    posts = [_sample_post(str(i)) for i in range(1, months + 1)]
+    for i, post in enumerate(posts, 1):
+        post["published_at"] = f"2026-{i:02d}-01T08:00:00+08:00"
+    task = {}
+    if exhaustive:
+        task = {
+            "requested_limit": 10_000,
+            "collection_coverage": _public_terminal_coverage(observed_post_count=months),
+        }
+    collection, _ = _collection(tmp_path, posts=posts, task_overrides=task)
+    output = tmp_path / "analysis"
+    cadence = _run_sealed_cadence_cli(collection, output)
+    assert cadence["seasonal_intensity"] == (0.0 if months > 1 else None)
+    assert cadence["cadence_inference_allowed"] is exhaustive
+    markdown = (output / "account-analysis-report.md").read_text(encoding="utf-8")
+    html = (output / "dashboard.html").read_text(encoding="utf-8")
+    for report in (markdown, html):
+        assert ("样本覆盖不足 3 个月，季节性结论置信度有限。" in report) is (months == 2 and exhaustive)
+        assert ("季节性强度" in report) is (months > 1 and exhaustive)

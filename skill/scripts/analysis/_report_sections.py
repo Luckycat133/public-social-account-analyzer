@@ -398,6 +398,13 @@ def build_publish_cadence(analysis) -> tuple[str, str]:
     if cadence_note:
         md += f"\n\n> {md_escape_text(cadence_note)}"
         html += f'<p class="note">{h_esc(cadence_note)}</p>'
+    intensity = cad.get("seasonal_intensity")
+    if inference_allowed and intensity is not None:
+        seasonality = f"季节性强度（月发布量变异系数）：{fmt_float(intensity, 4)}。"
+        if 0 < len(cad.get("monthly_distribution") or {}) < 3:
+            seasonality += "样本覆盖不足 3 个月，季节性结论置信度有限。"
+        md += f"\n\n> {seasonality}"
+        html += f'<p class="note">{h_esc(seasonality)}</p>'
     if ww:
         html += '<p class="note">工作日 / 周末分布</p>' + html_table(
             ["类别", "数量", "占比"],
