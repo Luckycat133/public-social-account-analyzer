@@ -1771,6 +1771,31 @@ def _run_sealed_cadence_cli(collection, output):
     return json.loads((output / "analysis.json").read_text(encoding="utf-8"))["publish_cadence"]
 
 
+@pytest.mark.parametrize("second_month,expected", [(1, None), (2, 1.0102)])
+def test_pipeline_seasonal_intensity_uses_sample_standard_deviation(
+    tmp_path, second_month, expected,
+):
+    posts = [_sample_post(str(index)) for index in range(1, 8)]
+    for post in posts[1:]:
+        post["published_at"] = f"2026-{second_month:02d}-02T08:00:00+08:00"
+    collection, _ = _collection(
+        tmp_path, posts=posts,
+        task_overrides={
+            "requested_limit": 10_000,
+            "stop_reason": None,
+            "collection_coverage": _public_terminal_coverage(observed_post_count=7),
+        },
+    )
+    cadence = _run_sealed_cadence_cli(collection, tmp_path / "analysis")
+    assert cadence["cadence_inference_allowed"] is True
+    assert cadence["seasonal_intensity"] == expected
+    if expected is None:
+        assert cadence["monthly_distribution"] == {"2026-01": 7}
+    else:
+        assert cadence["monthly_distribution"] == {"2026-01": 1, "2026-02": 6}
+        assert "高度集中" in cadence["seasonal_note"]
+
+
 @pytest.mark.parametrize("first,second,expected_weeks,expected_gap", [
     ("2026-12-25T23:59:00+08:00", "2027-01-02T00:01:00+08:00", 2, 168.03),
     ("2026-12-25T23:59:00+08:00", "2027-01-01T00:01:00+08:00", 1, 144.03),
