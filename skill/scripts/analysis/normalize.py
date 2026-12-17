@@ -153,6 +153,11 @@ def parse_metric(raw: Any) -> tuple[Optional[int], str]:
     if s == "":
         return (None, "hidden")
 
+    # A threshold is displayed evidence, but not an exact count. In particular,
+    # stripping the '+' or inequality before parsing would promote a lower bound.
+    if re.search(r"[<>≤≥＜＞]\s*=?\s*[0-9]|[0-9]\s*[万亿]?\s*[+＋]", s):
+        return (None, "partial")
+
     mult = 1
     if "亿" in s:
         mult = 100_000_000
@@ -406,7 +411,10 @@ def _normalize_post_record(
         raw_val = get_metric_value(raw, field)
         value, derived_status = parse_metric(raw_val)
         metric_values[field] = value
-        field_visibility.setdefault(field, derived_status)
+        if derived_status == "partial" and field_visibility.get(field) == "visible":
+            field_visibility[field] = "partial"
+        else:
+            field_visibility.setdefault(field, derived_status)
         # 字段出现但无法解析出数值 → 记录结构化错误（缺失/空值不算失败）。
         if derived_status == "partial":
             log_parse_error(field, raw_val)
