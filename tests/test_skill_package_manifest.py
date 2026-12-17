@@ -153,6 +153,7 @@ def test_packaged_archive_excludes_repo_only_paths(tmp_path) -> None:
         "skill/scripts/collect.py",
         "skill/scripts/_collect_cli.py",
         "skill/scripts/_collect_session.py",
+        "skill/scripts/_collect_recovery.py",
         "skill/scripts/_collect_finalize.py",
         "skill/scripts/run_pipeline.py",
         "skill/scripts/analysis/__init__.py",

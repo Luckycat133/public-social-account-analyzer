@@ -23,6 +23,7 @@ DECOMPOSED_MODULES = (
     "skill/scripts/collect.py",
     "skill/scripts/_collect_cli.py",
     "skill/scripts/_collect_session.py",
+    "skill/scripts/_collect_recovery.py",
     "skill/scripts/_collect_finalize.py",
     "skill/scripts/analysis/render_report.py",
     "skill/scripts/analysis/_report_html.py",
@@ -44,6 +45,21 @@ def test_all_decomposed_modules_stay_under_900_lines() -> None:
         assert path.is_file(), f"Missing decomposed module: {rel_path}"
         line_count = len(path.read_text(encoding="utf-8").splitlines())
         assert line_count < 900, f"{rel_path} has {line_count} lines (limit < 900)"
+
+
+def test_collection_recovery_keeps_the_legacy_session_and_cli_imports() -> None:
+    import _collect_recovery
+    import _collect_session
+    import collect
+
+    for name in (
+        "_canonical_resume_identity", "_load_existing_posts", "_parse_resume_posts",
+        "_latest_resume_published_at", "_merge_incremental", "_checkpoint_parameters",
+        "_load_collection_checkpoint", "_write_collection_checkpoint",
+    ):
+        implementation = getattr(_collect_recovery, name)
+        assert getattr(_collect_session, name) is implementation
+        assert getattr(collect, name) is implementation
 
 
 def test_all_skill_python_files_pass_py39_ast_and_stdlib_only_imports() -> None:
