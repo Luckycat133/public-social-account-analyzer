@@ -6,6 +6,8 @@ import importlib
 import hashlib
 import json
 import os
+import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -1749,6 +1751,81 @@ def test_unknown_compatibility_timestamps_do_not_change_true_hourly_gaps():
     assert cadence["median_interval_hours"] == cadence["longest_gap_hours"] == 36.0
     assert cadence["hour_distribution"]["0"] == cadence["hour_distribution"]["12"] == 1
     assert sum(cadence["hour_distribution"].values()) == 2
+
+
+def _run_sealed_cadence_cli(collection, output):
+    artifacts_before = {
+        path: path.read_bytes() for path in collection.rglob("*") if path.is_file()
+    }
+    repo = Path(__file__).resolve().parents[1]
+    completed = subprocess.run(
+        [sys.executable, str(repo / "skill/scripts/run_pipeline.py"),
+         "--input", str(collection), "--output", str(output)],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert (output / ".complete").is_file()
+    assert {
+        path: path.read_bytes() for path in collection.rglob("*") if path.is_file()
+    } == artifacts_before
+    return json.loads((output / "analysis.json").read_text(encoding="utf-8"))["publish_cadence"]
+
+
+@pytest.mark.parametrize("first,second,expected_weeks,expected_gap", [
+    ("2026-12-25T23:59:00+08:00", "2027-01-02T00:01:00+08:00", 2, 168.03),
+    ("2026-12-25T23:59:00+08:00", "2027-01-01T00:01:00+08:00", 1, 144.03),
+    ("2026-12-25T23:59:00+08:00", "2027-01-09T00:01:00+08:00", 3, 336.03),
+    ("2026-12-25", "2027-01-02", 2, None),
+    ("2026-12-25T23:59:00+08:00", "2026-12-25T01:01:00+08:00", 1, 22.97),
+    ("2026-12-24T23:50:00-05:00", "2027-01-01T00:10:00+09:00", 2, 154.33),
+], ids=["eight-dates", "seven-dates", "fifteen-dates", "date-only", "same-day", "offsets"])
+def test_pipeline_cadence_coverage_uses_local_calendar_dates(
+    tmp_path, first, second, expected_weeks, expected_gap,
+):
+    posts = [_sample_post("1"), _sample_post("2")]
+    for post, stamp in zip(posts, (first, second)):
+        post["published_at"] = stamp
+    collection, _ = _collection(tmp_path, posts=posts, task_overrides={"requested_limit": 2})
+    output = tmp_path / "analysis"
+    cadence = _run_sealed_cadence_cli(collection, output)
+    assert cadence["scope"] == "latest_n_sample"
+    assert cadence["coverage_days"] == len({first[:10], second[:10]})
+    assert cadence["median_interval_hours"] == cadence["longest_gap_hours"] == expected_gap
+    assert cadence["coverage_weeks"] == expected_weeks
+    assert cadence["weekly_avg"] == round(2 / expected_weeks, 4)
+    markdown = (output / "account-analysis-report.md").read_text(encoding="utf-8")
+    assert f"| 样本覆盖周数 | {expected_weeks} |" in markdown
+    assert f"| 样本窗口折算周均 | {2 / expected_weeks:.2f} |" in markdown
+
+
+def test_native_publication_cadence_keeps_same_place_for_equivalent_serializations(tmp_path):
+    from collectors.weibo import _build_post_raw
+
+    local = ("2026-12-25T23:59:00+08:00", "2027-01-02T00:01:00+08:00")
+    utc = ("2026-12-25T15:59:00Z", "2027-01-01T16:01:00Z")
+    profile = {
+        **_sample_profile(), "platform": "weibo", "account_id": "123456",
+        "profile_url": "https://weibo.com/u/123456",
+    }
+    cadence = []
+    for label, timestamps in (("local", local), ("utc", utc)):
+        posts = [
+            _build_post_raw({"id": post_id, "text": "作品", "created_at": stamp}, "123456")
+            for post_id, stamp in zip(("5123400000000001", "5123400000000002"), timestamps)
+        ]
+        # The actual native adapter, not offset spelling alone, proves +08:00.
+        assert tuple(post["published_at"] for post in posts) == local
+        collection, _ = _collection(
+            tmp_path, name=f"collection-{label}", posts=posts,
+            task_overrides={"platform": "weibo", "requested_limit": 2},
+            extra_artifacts={"source/profile.json": json.dumps(profile).encode("utf-8")},
+        )
+        cadence.append(_run_sealed_cadence_cli(collection, tmp_path / f"analysis-{label}"))
+    assert cadence[0] == cadence[1]
+    assert (cadence[0]["coverage_days"], cadence[0]["coverage_weeks"]) == (2, 2)
+    assert cadence[0]["weekly_avg"] == 1.0
+    assert {h: n for h, n in cadence[0]["hour_distribution"].items() if n} == {"0": 1, "23": 1}
+    assert cadence[0]["longest_gap_hours"] == 168.03
 
 
 def test_monthly_distribution_sort_key_orders_year_and_month_numerically():

@@ -171,8 +171,11 @@ def compute_cadence(valid: List[Dict[str, Any]]) -> Dict[str, Any]:
     date_only_count = sum(p.get("published_at_precision") == "date" for p in dated_posts)
     datetime_count = sum(p.get("published_at_precision") == "datetime" for p in dated_posts)
     min_d, max_d = min(dates), max(dates)
-    coverage_weeks = max(math.ceil((max_d - min_d).days / 7), 1)
-    coverage_days = len({(d.year, d.month, d.day) for d in dates})
+    # Coverage uses local calendar dates; hourly gaps still use elapsed time.
+    active_dates = {d.date() for d in dates}
+    calendar_span_days = (max(active_dates) - min(active_dates)).days
+    coverage_weeks = max(math.ceil(calendar_span_days / 7), 1)
+    coverage_days = len(active_dates)
     weekly_avg = len(dates) / coverage_weeks if coverage_weeks else None
 
     sorted_dates = sorted(dates)
