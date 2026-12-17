@@ -6,6 +6,8 @@ import sys
 
 import pytest
 
+from _collect_session import _parse_resume_posts
+
 from analysis.compare import ARTIFACT, ComparisonError, run
 from collectors.bilibili import _build_post_raw_from_medialist
 from collectors.weibo import _build_post_raw as weibo_post
@@ -247,3 +249,38 @@ def test_coarse_and_unmarked_legacy_adapter_dates_never_enter_exact_window(tmp_p
     row = _read(out)["accounts"][0]
     assert row["sample_post_count"] == 1
     assert row["coverage"]["unknown_publication_time"] == len(data) - 1
+
+
+@pytest.mark.parametrize(("platform", "sample_count", "likes_total"), [
+    ("bilibili", 3, 15), ("weibo", 2, 8),
+])
+def test_compare_cli_preserves_publication_precision_from_restored_csv(tmp_path, platform, sample_count, likes_total):
+    capture = "2026-10-05T02:00:00Z"
+    stamp = "2026-10-03T00:30:00Z"
+    data = _parse_resume_posts(None, (
+        "platform,post_id,published_at,published_at_precision,collection_status,likes,collected_at\n"
+        f"{platform},101,{stamp},date,SUCCESS,101,{capture}\n"
+        f"{platform},102,{stamp},unknown,SUCCESS,102,{capture}\n"
+        f"{platform},103,{stamp},datetime,SUCCESS,3,{capture}\n"
+        f"{platform},104,{stamp},datetime,SUCCESS,104,{capture}\n"
+        f"{platform},105,{stamp},date,SUCCESS,5,{capture}\n"
+        f"{platform},106,{stamp},,SUCCESS,7,{capture}\n"
+    ).encode("utf-8"))
+    data[3]["platform_metrics"] = {"published_at_precision": "date"}
+    data[4]["platform_metrics"] = {"published_at_precision": "datetime"}
+    left, right, out = [tmp_path / name for name in ("left", "right", "out")]
+    _collection(left, {"account": "100", "capture": capture, "sample": [], "extra": data}, platform)
+    _collection(right, {"account": "200", "capture": capture, "sample": []}, platform)
+    original = (left / "source/posts.jsonl").read_bytes()
+
+    command = [sys.executable, str(ROOT / "skill/scripts/analysis/compare.py"), "accounts",
+               "--boundary", DATES[1], "--boundary", DATES[2], "--collection", str(left),
+               "--collection", str(right), "--output", str(out)]
+    created = subprocess.run(command, capture_output=True, text=True, check=True)
+    verified = subprocess.run(command + ["--verify"], capture_output=True, text=True, check=True)
+    assert created.stdout == verified.stdout
+    row = _read(out)["accounts"][0]
+    assert row["sample_post_count"] == sample_count
+    assert row["coverage"]["unknown_publication_time"] == len(data) - sample_count
+    assert row["metrics"]["likes"] == {"observed": sample_count, "denominator": sample_count, "total": likes_total}
+    assert (left / "source/posts.jsonl").read_bytes() == original
