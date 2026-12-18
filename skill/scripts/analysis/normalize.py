@@ -194,12 +194,12 @@ def parse_time(raw: Any, *, reference_year: int | None = None) -> Optional[datet
 def _parse_time_with_precision(
     raw: Any, *, reference_year: int | None = None
 ) -> tuple[Optional[datetime], str]:
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
         return None, "unknown"
     if isinstance(raw, (int, float)):
         # 数值视为 Unix 秒级时间戳（容错）。
         try:
-            return datetime.fromtimestamp(int(raw), tz=CST), "datetime"
+            return datetime.fromtimestamp(raw, tz=CST), "datetime"
         except (ValueError, OverflowError, OSError):
             return None, "unknown"
 
@@ -447,7 +447,7 @@ def _normalize_post_record(
         platform_metrics = {}
     # A restored normalized CSV can carry the original precision as a column.
     precision = platform_metrics.get("published_at_precision", raw.get("published_at_precision"))
-    if precision not in ("datetime", "date", "unknown"):
+    if published is None or precision not in ("datetime", "date", "unknown"):
         precision = inferred_precision
 
     def optional_bool(key: str, default: bool) -> bool:
