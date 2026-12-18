@@ -173,6 +173,7 @@ class _PosixDirectoryChain:
     def __init__(self, entries: list[_PosixChainEntry]) -> None:
         self.entries = entries
         self.closed = False
+        self._darwin_var_identity: tuple[int, int] | None = None
 
     @property
     def leaf_fd(self) -> int:
@@ -218,6 +219,19 @@ class _PosixDirectoryChain:
                 except OSError:
                     pass
 
+    def directory_components(self, components: list[str], error_type: type[WorkspaceError]) -> list[str]:
+        """Expand only macOS's fixed root-owned /var alias, never resolve the user path."""
+        if sys.platform != "darwin" or components[:1] != ["var"]:
+            return components
+        root_fd = self.entries[0].descriptor
+        meta = os.stat("var", dir_fd=root_fd, follow_symlinks=False)
+        if not stat.S_ISLNK(meta.st_mode):
+            return components
+        if meta.st_uid != 0 or os.readlink("var", dir_fd=root_fd) not in {"private/var", "/private/var"}:
+            raise error_type("workspace path component cannot be opened safely")
+        self._darwin_var_identity = _identity(meta)
+        return ["private", *components]
+
     def validate(self, *, error_type: type[WorkspaceError]) -> None:
         if self.closed or not self.entries:
             raise error_type("workspace path chain is closed")
@@ -232,6 +246,13 @@ class _PosixDirectoryChain:
                 or _identity(named_root) != root.identity
             ):
                 raise error_type("workspace root identity changed")
+            if self._darwin_var_identity is not None:
+                # A symlink target is immutable for a given link; reject a replaced alias.
+                var = os.stat("var", dir_fd=root.descriptor, follow_symlinks=False)
+                if (not stat.S_ISLNK(var.st_mode) or var.st_uid != 0
+                        or _identity(var) != self._darwin_var_identity
+                        or os.readlink("var", dir_fd=root.descriptor) not in {"private/var", "/private/var"}):
+                    raise error_type("workspace system alias identity changed")
             for parent, child in zip(self.entries, self.entries[1:]):
                 held = os.fstat(child.descriptor)
                 named = os.stat(
@@ -282,7 +303,8 @@ def _open_posix_directory_chain(
             [_PosixChainEntry(None, root_fd, _identity(root_metadata))]
         )
         root_fd = -1
-        for component in (part for part in target.split(os.sep) if part):
+        components = [part for part in target.split(os.sep) if part]
+        for component in chain.directory_components(components, error_type):
             chain.append(component, error_type=error_type)
         chain.validate(error_type=error_type)
         return chain

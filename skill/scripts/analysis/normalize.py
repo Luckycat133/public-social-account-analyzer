@@ -149,7 +149,9 @@ def parse_metric(raw: Any) -> tuple[Optional[int], str]:
             return (None, "hidden")
         return (int(raw), "visible") if raw >= 0 else (None, "partial")
 
-    s = str(raw).strip().replace("−", "-").replace("－", "-")
+    if not isinstance(raw, str):
+        return (None, "partial")
+    s = raw.strip().replace("−", "-").replace("－", "-")
     if s == "":
         return (None, "hidden")
 
@@ -158,19 +160,14 @@ def parse_metric(raw: Any) -> tuple[Optional[int], str]:
     if re.search(r"[<>≤≥＜＞]\s*=?\s*[0-9]|[0-9]\s*[万亿]?\s*[+＋]", s):
         return (None, "partial")
 
-    mult = 1
-    if "亿" in s:
-        mult = 100_000_000
-    elif "万" in s:
-        mult = 10_000
-
-    # 仅保留数字、小数点与负号，去掉 "赞" / "播放" / 逗号 / 空格等噪声。
-    cleaned = re.sub(r"[^0-9.-]", "", s)
-    if cleaned in ("", "."):
-        # 字段出现但无可用数字 → 部分可见。
+    # Accept one displayed quantity (including grouped thousands), not a range or joined counters.
+    number = r"-?(?:(?:[0-9]{1,3}(?:[,， \u00a0\u202f][0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)"
+    tokens = re.findall(number, s)
+    if len(tokens) != 1:
         return (None, "partial")
+    mult = 100_000_000 if "亿" in s else 10_000 if "万" in s else 1
     try:
-        numeric = float(cleaned) * mult
+        numeric = float(re.sub(r"[,，\s]", "", tokens[0])) * mult
         if not math.isfinite(numeric) or numeric < 0:
             return (None, "partial")
         return (int(round(numeric)), "visible")
