@@ -535,6 +535,11 @@ def test_reversed_collection_range_fails_before_workspace_creation(
     ("7月5日", "2026-07-05T00:00:00+08:00", "date"),
     ("2026-7-5 0:00:00", "2026-07-05T00:00:00+08:00", "datetime"),
     ("2026-07-05T00:00:00Z", "2026-07-05T00:00:00+00:00", "datetime"),
+    ("2026年7月5日 13:40:12", "2026-07-05T13:40:12+08:00", "datetime"),
+    ("7月5日 09:20", "2026-07-05T09:20:00+08:00", "datetime"),
+    ("2026年7月5日0：00", "2026-07-05T00:00:00+08:00", "datetime"),
+    ("2026年7月5日 25:01", None, "unknown"),
+    ("7月5日 09:99", None, "unknown"),
     ("2026年2月30日", None, "unknown"),
 ])
 def test_publication_precision_matches_the_parsed_input(raw, expected, precision):

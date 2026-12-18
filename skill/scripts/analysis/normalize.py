@@ -246,24 +246,20 @@ def _parse_time_with_precision(
         except ValueError:
             pass
 
-    # 4) "YYYY年M月D日"
-    m = re.match(r"^(\d{4})年(\d{1,2})月(\d{1,2})日", s)
+    # Chinese calendar dates may include an explicit clock. Match the whole
+    # observation: an invalid clock is not evidence of a valid midnight.
+    m = re.fullmatch(
+        r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日"
+        r"(?:\s*(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?)?", s,
+    )
     if m:
+        year, month, day, hour, minute, second = m.groups()
         try:
             return datetime(
-                int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=CST
-            ), "date"
-        except ValueError:
-            pass
-
-    # 5) "M月D日"（批量归一化时锚定同批最新作品的年份）
-    m = re.match(r"^(\d{1,2})月(\d{1,2})日", s)
-    if m:
-        try:
-            ref_year = reference_year or datetime.now(CST).year
-            return datetime(
-                ref_year, int(m.group(1)), int(m.group(2)), tzinfo=CST
-            ), "date"
+                int(year) if year is not None else (reference_year or datetime.now(CST).year),
+                int(month), int(day), int(hour or 0), int(minute or 0),
+                int(second or 0), tzinfo=CST,
+            ), "datetime" if hour is not None else "date"
         except ValueError:
             pass
 
