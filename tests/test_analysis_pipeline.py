@@ -3261,3 +3261,37 @@ def test_pipeline_report_flags_low_month_seasonality_confidence(tmp_path, months
     for report in (markdown, html):
         assert ("样本覆盖不足 3 个月，季节性结论置信度有限。" in report) is (months == 2 and exhaustive)
         assert ("季节性强度" in report) is (months > 1 and exhaustive)
+
+
+def test_pipeline_keeps_invalid_video_duration_out_of_normalized_evidence(tmp_path):
+    import csv
+
+    durations = {
+        "negative-fraction": -0.25,
+        "negative-int": -5,
+        "overflow": 10**310,
+        "boolean": True,
+        "string": "30",
+        "missing": None,
+        "zero": 0,
+        "valid": 29.75,
+    }
+    posts = [
+        {**_sample_post(post_id), "duration_seconds": duration,
+         "field_visibility": {"duration_seconds": "visible"}}
+        for post_id, duration in durations.items()
+    ]
+    collection, _ = _collection(tmp_path, posts=posts)
+    output = tmp_path / "analysis"
+    _run_sealed_cadence_cli(collection, output)
+    with (output / "normalized-posts.csv").open(encoding="utf-8", newline="") as handle:
+        rows = {row["post_id"]: row for row in csv.DictReader(handle)}
+
+    assert {post_id: row["duration_seconds"] for post_id, row in rows.items()} == {
+        "negative-fraction": "", "negative-int": "", "boolean": "", "string": "",
+        "overflow": "", "missing": "", "zero": "0", "valid": "30",
+    }
+    for post_id in ("negative-fraction", "negative-int", "overflow", "boolean", "string"):
+        assert json.loads(rows[post_id]["field_visibility"])["duration_seconds"] == "partial"
+    for post_id in ("zero", "valid"):
+        assert json.loads(rows[post_id]["field_visibility"])["duration_seconds"] == "visible"

@@ -421,6 +421,25 @@ def _normalize_post_record(
         if derived_status == "partial":
             log_parse_error(field, raw_val)
 
+    duration = raw.get("duration_seconds")
+    if duration is not None and duration != "":
+        try:
+            valid_duration = (
+                isinstance(duration, (int, float))
+                and not isinstance(duration, bool)
+                and duration >= 0
+                and math.isfinite(duration)
+            )
+        except OverflowError:
+            valid_duration = False
+        if not valid_duration:
+            log_parse_error("duration_seconds", duration)
+            if field_visibility.get("duration_seconds") in (None, "visible"):
+                field_visibility["duration_seconds"] = "partial"
+            duration = None
+    else:
+        duration = None
+
     platform_metrics = raw.get("platform_metrics")
     if isinstance(platform_metrics, dict):
         platform_metrics = copy.deepcopy(platform_metrics)
@@ -457,10 +476,7 @@ def _normalize_post_record(
         "content_type": normalize_content_type(raw.get("content_type")),
         "title": raw.get("title"),
         "text": raw.get("text"),
-        "duration_seconds": raw.get("duration_seconds")
-        if isinstance(raw.get("duration_seconds"), (int, float))
-        and not isinstance(raw.get("duration_seconds"), bool)
-        else None,
+        "duration_seconds": duration,
         "hashtags": normalize_hashtags(raw.get("hashtags")),
         "is_pinned": to_bool_flag(raw.get("is_pinned")),
         "is_repost": to_bool_flag(raw.get("is_repost")),
