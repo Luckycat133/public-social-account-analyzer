@@ -600,3 +600,25 @@ def test_legacy_calendar_dates_do_not_invent_report_hours():
     points = report_charts.svg_timeline_scatter(report_data["posts"])
     assert "BVmidnight" in points and "BVdaytime" in points
     assert all(identifier not in points for identifier, _ in raw_dates[:3])
+
+
+@pytest.mark.parametrize("raw", [-1, -0.25, "-1赞", "−1", "－2.5万"])
+def test_negative_metrics_are_not_exact_counts(raw):
+    assert normalize.parse_metric(raw) == (None, "partial")
+
+
+def test_negative_counts_do_not_create_engagement_or_hide_true_zero():
+    raw = {"platform": "bilibili", "post_id": "negative-counts", "views": 100,
+           "likes": "－12", "comments": -5, "shares": -0.5}
+    row, _ = normalize.normalize_post(raw)
+    for field in ("likes", "comments", "shares"):
+        assert row[field] is None
+        assert row["_visibility"][field] == "partial"
+    rate = analyze.compute_engagement(analyze.build_posts([row]), {})["view_based_engagement_rate"]
+    assert rate["median"] is None
+    assert rate["count"] == 0
+    raw["favorites"] = 0
+    row, _ = normalize.normalize_post(raw)
+    rate = analyze.compute_engagement(analyze.build_posts([row]), {})["view_based_engagement_rate"]
+    assert rate["median"] == 0
+    assert rate["count"] == 1

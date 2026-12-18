@@ -143,13 +143,13 @@ def parse_metric(raw: Any) -> tuple[Optional[int], str]:
     if isinstance(raw, bool):
         return (None, "hidden")
     if isinstance(raw, int):
-        return (raw, "visible")
+        return (raw, "visible") if raw >= 0 else (None, "partial")
     if isinstance(raw, float):
         if math.isnan(raw) or math.isinf(raw):
             return (None, "hidden")
-        return (int(raw), "visible")
+        return (int(raw), "visible") if raw >= 0 else (None, "partial")
 
-    s = str(raw).strip()
+    s = str(raw).strip().replace("−", "-").replace("－", "-")
     if s == "":
         return (None, "hidden")
 
@@ -170,8 +170,10 @@ def parse_metric(raw: Any) -> tuple[Optional[int], str]:
         # 字段出现但无可用数字 → 部分可见。
         return (None, "partial")
     try:
-        value = int(round(float(cleaned) * mult))
-        return (value, "visible")
+        numeric = float(cleaned) * mult
+        if not math.isfinite(numeric) or numeric < 0:
+            return (None, "partial")
+        return (int(round(numeric)), "visible")
     except ValueError:
         return (None, "partial")
 
