@@ -147,7 +147,7 @@ def parse_metric(raw: Any) -> tuple[Optional[int], str]:
     if isinstance(raw, float):
         if math.isnan(raw) or math.isinf(raw):
             return (None, "hidden")
-        return (int(raw), "visible") if raw >= 0 else (None, "partial")
+        return (int(raw), "visible") if raw >= 0 and raw.is_integer() else (None, "partial")
 
     if not isinstance(raw, str):
         return (None, "partial")
@@ -170,12 +170,16 @@ def parse_metric(raw: Any) -> tuple[Optional[int], str]:
     tokens = re.findall(number, s)
     if len(tokens) != 1:
         return (None, "partial")
-    mult = 100_000_000 if "亿" in s else 10_000 if "万" in s else 1
+    scale = 8 if "亿" in s else 4 if "万" in s else 0
+    whole, _, fraction = re.sub(r"[,，\s]", "", tokens[0]).partition(".")
+    # Shift decimal digits exactly. Fractional events are not observed counts;
+    # binary float/round would fabricate an integer or change a long count.
+    fraction = fraction.rstrip("0")
+    if len(fraction) > scale:
+        return (None, "partial")
     try:
-        numeric = float(re.sub(r"[,，\s]", "", tokens[0])) * mult
-        if not math.isfinite(numeric) or numeric < 0:
-            return (None, "partial")
-        return (int(round(numeric)), "visible")
+        count = int((whole or "0") + fraction.ljust(scale, "0"))
+        return (count, "visible") if 0 <= count <= sys.float_info.max else (None, "partial")
     except ValueError:
         return (None, "partial")
 
