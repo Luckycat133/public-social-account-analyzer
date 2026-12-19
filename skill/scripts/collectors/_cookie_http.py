@@ -44,6 +44,16 @@ def open_platform_request(
     return urllib.request.build_opener(_RejectRedirects()).open(request, timeout=timeout)
 
 
+MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+def _read_bounded_bytes(response: Any, max_bytes: int = MAX_HTTP_RESPONSE_BYTES) -> bytes:
+    raw = response.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"HTTP response exceeded maximum size of {max_bytes} bytes")
+    return raw
+
+
 def fetch_platform_text(
     url: str,
     *,
@@ -55,6 +65,7 @@ def fetch_platform_text(
     platform_label: str,
     not_found_message: str | None = None,
     on_response: Callable[[Any], None] | None = None,
+    max_bytes: int = MAX_HTTP_RESPONSE_BYTES,
 ) -> str:
     """Fetch UTF-8 text with bounded Cookie redirect isolation and safe error mapping."""
     request_headers = dict(headers)
@@ -66,7 +77,7 @@ def fetch_platform_text(
         with open_platform_request(request, platform=platform, timeout=timeout) as response:
             if on_response is not None:
                 on_response(response)
-            return response.read().decode("utf-8", "replace")
+            return _read_bounded_bytes(response, max_bytes).decode("utf-8", "replace")
     except urllib.error.HTTPError as error:
         if error.code in (401, 403):
             raise error_type(

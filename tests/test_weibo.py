@@ -282,12 +282,6 @@ def test_weibo_does_not_treat_302_as_login_required():
 
     from collectors.weibo import WeiboError, _http_get_text
 
-    class _Boom:
-        def __init__(self, code):
-            self.code = code
-
-    request = _Boom(302)
-
     def fake_urlopen(_req, timeout=None):
         raise urllib.error.HTTPError(
             "https://weibo.com/jack",

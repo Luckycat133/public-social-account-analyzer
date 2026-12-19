@@ -154,3 +154,35 @@ def test_public_collector_uses_cookie_redirect_boundary(module, url, error_type,
     assert seen[0][1] == "session=" + _SENTINEL
     assert raised.value.stop_reason == module.ACCESS_RESTRICTED
     assert _SENTINEL not in str(raised.value)
+
+
+def test_fetch_platform_text_rejects_oversized_response(monkeypatch):
+    from collectors import _cookie_http
+
+    class _OversizedResponse:
+        def __init__(self, payload):
+            self._buf = io.BytesIO(payload)
+
+        def read(self, size=-1):
+            return self._buf.read(size)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(
+        _cookie_http,
+        "open_platform_request",
+        lambda request, *, platform, timeout: _OversizedResponse(b"x" * 32),
+    )
+    with pytest.raises(ValueError, match="exceeded maximum size"):
+        _cookie_http.fetch_platform_text(
+            "https://weibo.com/ajax/profile/info?uid=123456",
+            platform="weibo",
+            headers={},
+            error_type=weibo.WeiboError,
+            platform_label="微博",
+            max_bytes=16,
+        )

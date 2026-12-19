@@ -464,6 +464,37 @@ def test_rejects_invalid_list_has_more_cursor_and_video_id(response):
     assert exc_info.value.partial_posts == []
 
 
+def test_urllib_transport_rejects_oversized_response(monkeypatch):
+    import io
+    import urllib.request
+
+    class _OversizedResponse:
+        def __init__(self, payload):
+            self._buf = io.BytesIO(payload)
+
+        def read(self, size=-1):
+            return self._buf.read(size)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _FakeOpener:
+        def open(self, request, timeout=20):
+            return _OversizedResponse(b"x" * 32)
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a, **kw: _FakeOpener())
+    with pytest.raises(ValueError, match="exceeded maximum size"):
+        openapi._urllib_transport(
+            method="GET",
+            url="https://open.douyin.com/video/list/?cursor=0&count=20",
+            headers={},
+            max_bytes=16,
+        )
+
+
 def test_api_errors_never_include_token_even_when_transport_echoes_it():
     transport = FakeTransport([RuntimeError(f"failed header access-token={TOKEN}")])
 

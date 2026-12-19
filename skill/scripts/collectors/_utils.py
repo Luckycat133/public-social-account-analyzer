@@ -192,14 +192,14 @@ def merge_missing_dict(
                     value,
                     treat_empty_dict_missing=treat_empty_dict_missing,
                 )
-        elif (
-            key not in target
-            or _is_missing_field_value(
-                current, treat_empty_dict_missing=treat_empty_dict_missing
-            )
+        elif key not in target:
+            if not _is_missing_field_value(
+                value, treat_empty_dict_missing=treat_empty_dict_missing
+            ) or not treat_empty_dict_missing:
+                target[key] = copy.deepcopy(value)
+        elif _is_missing_field_value(
+            current, treat_empty_dict_missing=treat_empty_dict_missing
         ) and not _is_missing_field_value(
             value, treat_empty_dict_missing=treat_empty_dict_missing
         ):
-            target[key] = copy.deepcopy(value)
-        elif key not in target and not treat_empty_dict_missing:
             target[key] = copy.deepcopy(value)

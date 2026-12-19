@@ -476,8 +476,7 @@ def build_metrics_dashboard(analysis) -> tuple[str, str]:
             fmt_pct(d.get("missing_rate")),
         ])
     md = md_table(headers, rows) if rows else EMPTY_MD
-    html = html_table(headers, [[Raw(h_esc(c)) if i == 0 else Raw(h_esc(c))
-                                 for i, c in enumerate(r)] for r in rows]) if rows else EMPTY_HTML
+    html = html_table(headers, [[Raw(h_esc(c)) for c in r] for r in rows]) if rows else EMPTY_HTML
 
     # 互动率（分母透明，四分法分列呈现）
     er_defs = [

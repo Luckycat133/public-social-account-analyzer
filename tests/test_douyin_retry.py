@@ -161,7 +161,11 @@ def test_login_and_browser_unavailable_are_not_retried(tmp_path):
     ):
         waits: list[int] = []
 
-        def run_attempt(command: list[str]) -> int:
+        def run_attempt(
+            command: list[str],
+            reason: str = reason,
+            diagnostic_code: str | None = diagnostic_code,
+        ) -> int:
             output = Path(command[command.index("--out") + 1])
             _write_task(
                 output,

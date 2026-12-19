@@ -634,8 +634,8 @@ def _business_positioning_block(analysis) -> tuple[str, str]:
     if not isinstance(positioning, dict):
         return "", ""
     md_blocks, html_blocks = ["**模型业务洞察：账号定位**"], ['<p class="note">模型业务洞察：账号定位</p>']
-    for field, label in _BUSINESS_POSITIONING_LABELS:
-        claim = positioning.get(field)
+    for field_key, label in _BUSINESS_POSITIONING_LABELS:
+        claim = positioning.get(field_key)
         if isinstance(claim, dict):
             stmt = claim.get("statement") or "—"
             m, h = _render_business_card(analysis, label, md_escape_text(stmt), f"<p>{h_esc(stmt)}</p>", claim.get("evidence"))

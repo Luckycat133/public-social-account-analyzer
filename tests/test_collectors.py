@@ -1304,7 +1304,10 @@ def test_post_list_failure_persists_safe_platform_response_code(
         stop_reason = "RATE_LIMITED"
         diagnostic_code = "BILIBILI_MEDIALIST_DISCOVERY"
         platform_response_code = -799
-        partial_posts = []
+
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.partial_posts = []
 
     class RestrictedAdapter(_SafeCommentAdapter):
         platform = "bilibili"
