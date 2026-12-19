@@ -25,7 +25,7 @@ from ._constants import (
 from ._cookie_http import fetch_platform_text
 from ._utils import (
     extract_hashtags,
-    in_date_range,
+    post_in_requested_window,
     now_iso,
     optional_public_bool as _optional_bool,
     parse_int,
@@ -595,18 +595,29 @@ class XiaohongshuCollector(BaseCollector):
             raise XiaohongshuError(PARSER_FAILED, "小红书公开页面未提供笔记列表")
         posts: list[dict[str, Any]] = []
         seen: set[str] = set()
+        unresolved_dates: set[str] = set()
         for note in notes:
             if not isinstance(note, dict):
                 continue
             raw = _raw_note(note)
             if raw is None or raw["post_id"] in seen:
                 continue
-            if not in_date_range(raw.get("published_at"), date_range, allow_unknown=True):
+            matches = post_in_requested_window(raw, date_range)
+            if matches is None:
+                unresolved_dates.add(raw["post_id"])
                 continue
+            unresolved_dates.discard(raw["post_id"])
             seen.add(raw["post_id"])
+            if not matches:
+                continue
             posts.append(self.normalize_post(raw))
             if len(posts) >= limit:
                 break
+        if unresolved_dates and len(posts) < limit:
+            error = XiaohongshuError(PARSER_FAILED, "部分作品无法判断是否落在指定日期范围")
+            error.partial_posts = posts
+            error.diagnostic_code = "PUBLICATION_DATE_UNKNOWN"
+            raise error
         if not posts:
             raise XiaohongshuError(NO_PUBLIC_CONTENT, "小红书公开页面没有可核验笔记")
         return posts

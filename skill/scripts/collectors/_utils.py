@@ -95,6 +95,29 @@ def _parse_iso_instant(value: str) -> datetime | None:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=BEIJING_TZ)
 
 
+def post_in_requested_window(
+    row: dict[str, Any], date_range: tuple[str | None, str | None] | None,
+) -> bool | None:
+    """True/False for a known window relation, None for unprovable dates."""
+    if not date_range or not any(date_range):
+        return True
+    metadata = row.get("platform_metrics")
+    precision = row.get("published_at_precision")
+    if isinstance(metadata, dict):
+        precision = metadata.get("published_at_precision", precision)
+    stamp = row.get("published_at")
+    if precision == "unknown" or not isinstance(stamp, str):
+        return None
+    instant = _parse_iso_instant(stamp)
+    if instant is None:
+        return None
+    start, end = date_range
+    lo = _parse_iso_instant(start) if start else None
+    hi = _parse_iso_instant(end) if end else None
+    return ((not start or lo is not None and lo <= instant)
+            and (not end or hi is not None and instant <= hi))
+
+
 def in_date_range(
     published_at: Any,
     date_range: tuple[str | None, str | None] | None,
