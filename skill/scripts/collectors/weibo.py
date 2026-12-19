@@ -389,13 +389,14 @@ class WeiboCollector(BaseCollector):
             raise WeiboError(ACCOUNT_UNAVAILABLE, "微博 profile/info 未返回用户信息")
         followers = _int(user.get("followers_count"))
         post_count = _int(user.get("statuses_count"))
+        verification = user.get("verified")
         raw = {
             "platform": PLATFORM,
             "account_id": str(user.get("id") or uid),
             "account_name": user.get("screen_name"),
             "profile_url": canonical_url,
             "bio": user.get("description"),
-            "verified": bool(user.get("verified")),
+            "verified": optional_public_bool(verification),
             "followers": followers,
             "post_count": post_count,
             "level": None,
@@ -408,7 +409,11 @@ class WeiboCollector(BaseCollector):
             },
             "collected_at": _now_iso(),
         }
-        raw["field_visibility"] = visibility_map(raw, ("followers", "post_count"))
+        raw["field_visibility"] = visibility_map(raw, ("followers", "post_count", "verified"))
+        if raw["verified"] is None and verification is not None and not (
+            isinstance(verification, str) and not verification.strip()
+        ):
+            raw["field_visibility"]["verified"] = "partial"
         return self.normalize_profile(raw)
 
     def collect_post_list(

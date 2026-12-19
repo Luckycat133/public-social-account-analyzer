@@ -90,6 +90,23 @@ def test_enabled_collect_profile_parses(enabled, monkeypatch):
     assert prof["field_visibility"]["post_count"] == "visible"
 
 
+@pytest.mark.parametrize(("fields", "expected", "visibility"), [
+    ({}, None, "hidden"), ({"verified": None}, None, "hidden"),
+    ({"verified": " "}, None, "hidden"), ({"verified": "unknown"}, None, "partial"),
+    ({"verified": 2}, None, "partial"), ({"verified": {"value": 1}}, None, "partial"),
+    ({"verified": False}, False, "visible"), ({"verified": "false"}, False, "visible"),
+    ({"verified": "0"}, False, "visible"), ({"verified": 0}, False, "visible"),
+    ({"verified": True}, True, "visible"), ({"verified": " TRUE "}, True, "visible"),
+    ({"verified": 1}, True, "visible"),
+])
+def test_profile_verification_requires_explicit_evidence(enabled, monkeypatch, fields, expected, visibility):
+    user = {"id": 123456, "screen_name": "fixture", **fields}
+    monkeypatch.setattr(weibo, "_http_get_json", lambda _url: {"data": {"user": user}})
+    profile = WeiboCollector().collect_profile("https://weibo.com/u/123456")
+    assert profile["verified"] is expected
+    assert profile["field_visibility"]["verified"] == visibility
+
+
 def test_weibo_public_access_check_reports_accessible(enabled, monkeypatch):
     """Returning no `accessible` flag makes the orchestration reject public pages."""
     monkeypatch.setattr(weibo, "_http_get_json", _fake_json)
