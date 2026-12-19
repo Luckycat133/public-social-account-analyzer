@@ -359,11 +359,11 @@ def _preflight_windows() -> None:
 
 
 class _WindowsFileTime(ctypes.Structure):
-    _fields_ = [("low", ctypes.c_uint32), ("high", ctypes.c_uint32)]
+    _fields_ = (("low", ctypes.c_uint32), ("high", ctypes.c_uint32))
 
 
 class _WindowsHandleInformation(ctypes.Structure):
-    _fields_ = [
+    _fields_ = (
         ("attributes", ctypes.c_uint32),
         ("creation_time", _WindowsFileTime),
         ("access_time", _WindowsFileTime),
@@ -374,7 +374,7 @@ class _WindowsHandleInformation(ctypes.Structure):
         ("links", ctypes.c_uint32),
         ("index_high", ctypes.c_uint32),
         ("index_low", ctypes.c_uint32),
-    ]
+    )
 
 
 def _windows_kernel32():

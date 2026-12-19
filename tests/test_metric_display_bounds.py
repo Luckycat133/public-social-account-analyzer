@@ -13,7 +13,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "skill" / "scripts"
 class DisplayBoundsTest(unittest.TestCase):
     def test_explicit_bounds_are_not_exact_metric_observations(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             source = root / "source"
             source.mkdir()
             raw = [

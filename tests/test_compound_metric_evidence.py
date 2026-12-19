@@ -15,7 +15,7 @@ class CompoundMetricEvidenceTest(unittest.TestCase):
         displays = ["1.2万～1.8万", "播放12 / 评论3", "1,200至2,500", "9~12", {"min": 3, "max": 5},
                     "12,345播放", "1.2万播放", "0赞", 12, None]
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             (root / "source").mkdir()
             posts = [dict(platform="bilibili", post_id=str(i), collection_status="SUCCESS",
                           views=v, field_visibility={"views": "visible"} if v is not None else {})
