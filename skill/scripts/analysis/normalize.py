@@ -157,7 +157,12 @@ def parse_metric(raw: Any) -> tuple[Optional[int], str]:
 
     # A threshold is displayed evidence, but not an exact count. In particular,
     # stripping the '+' or inequality before parsing would promote a lower bound.
-    if re.search(r"[<>≤≥＜＞]\s*=?\s*[0-9]|[0-9]\s*[万亿]?\s*[+＋]", s):
+    # Textual bounds and percentages also cannot establish an exact event count.
+    if re.search(
+        r"[<>≤≥＜＞]\s*=?\s*[0-9]|[0-9]\s*[万亿]?\s*[+＋]|[%％‰]|百分之|"
+        r"超过|超出|高于|大于|至少|不少于|以上|不足|低于|少于|小于|至多|不满|以下|以内|起步",
+        s,
+    ):
         return (None, "partial")
 
     # Accept one displayed quantity (including grouped thousands), not a range or joined counters.
