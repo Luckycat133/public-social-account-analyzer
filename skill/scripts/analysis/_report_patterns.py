@@ -634,16 +634,23 @@ def build_strategy(analysis, profile) -> tuple[str, str]:
         ww = cad.get("weekday_weekend", {}) or {}
         if ww:
             wc, ec = int(ww.get("weekday_count") or 0), int(ww.get("weekend_count") or 0)
-            if ec and wc:
+            if wc == ec and wc > 0:
+                tips.append(f"有效样本中工作日和周末发布数量相同（各 {wc} 条），没有占比更高的一方。")
+            elif ec and wc:
                 dom = "周末" if ec > wc else "工作日"
                 tips.append(f"有效样本中 {dom}发布占比更高（周末 {fmt_pct(ww.get('weekend_pct'))} / "
                             f"工作日 {fmt_pct(ww.get('weekday_pct'))}），可在该时段优先排播，但需注意样本量是否足以支撑结论。")
         wd = cad.get("weekday_distribution", {}) or {}
         if wd:
-            top_day = max(((int(wd.get(str(i), 0)), i) for i in range(7)), default=(0, 0))
-            if top_day[0] > 0:
-                tips.append(f"发布最密集的星期为 {WEEKDAY_NAMES[top_day[1]]}（{top_day[0]} 条），"
-                            f"可作为稳定更新锚点，但仍应结合表现数据验证。")
+            counts = [int(wd.get(str(i), 0)) for i in range(7)]
+            peak = max(counts)
+            if peak > 0:
+                leaders = [day for day, count in zip(WEEKDAY_NAMES, counts) if count == peak]
+                if len(leaders) == 1:
+                    tips.append(f"发布最密集的星期为 {leaders[0]}（{peak} 条），"
+                                f"可作为稳定更新锚点，但仍应结合表现数据验证。")
+                else:
+                    tips.append(f"有效样本中{'、'.join(leaders)}并列最多（各 {peak} 条），没有唯一的发布高峰日。")
 
     eng = _safe_get(analysis, "engagement", default={}) or {}
     vber = eng.get("view_based_engagement_rate", {}) or {}
@@ -668,16 +675,19 @@ def build_strategy(analysis, profile) -> tuple[str, str]:
         if f and f != "unknown":
             fmt_counter[f] += 1
     if fmt_counter:
-        top_fmt = fmt_counter.most_common(1)[0][0]
+        peak = max(fmt_counter.values())
+        formats = sorted(f for f, count in fmt_counter.items() if count == peak)
         classification_note = (
             "分类已完成严格覆盖校验；该结论仍仅描述当前样本，不代表因果关系。"
             if _classification_is_completed(analysis)
             else "分类状态可能为 pending-model，结论仅供参考。"
         )
-        tips.append(
-            f"已分类内容中最常见的内容形式为「{top_fmt}」，可作为账号内容结构基线；"
-            f"{classification_note}"
-        )
+        if len(formats) == 1:
+            tip = f"已分类内容中最常见的内容形式为「{formats[0]}」，可作为账号内容结构基线"
+        else:
+            names = "、".join(f"「{f}」" for f in formats)
+            tip = f"已分类内容中{names}并列最多（各 {peak} 条）"
+        tips.append(f"{tip}；{classification_note}")
 
     sb = _safe_get(analysis, "sample_boundary", default={}) or {}
     valid = sb.get("valid")
