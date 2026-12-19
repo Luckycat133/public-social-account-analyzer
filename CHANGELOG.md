@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 将 `run_pipeline.py` 的 CLI 参数解析与分发提取至 `skill/scripts/_pipeline_cli.py`，同步 `docs/architecture/STRUCTURE.md`，移除 `pyproject.toml` 末尾多余空行并在 CI 中固定 `ruff` 版本。
+
 ## [0.9.12] - 2026-12-02
 
 - 两个平台的完整采集结果判定共用有界重试模块；授权入口复用 OpenAPI 客户端的凭据格式校验，移除重复规则。

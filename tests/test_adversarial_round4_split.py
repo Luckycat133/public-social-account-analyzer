@@ -62,8 +62,33 @@ def test_collection_recovery_keeps_the_legacy_session_and_cli_imports() -> None:
         assert getattr(collect, name) is implementation
 
 
+def _stdlib_module_names() -> set[str]:
+    stdlib_names = set(getattr(sys, "stdlib_module_names", ()))
+    if stdlib_names:
+        return stdlib_names | {"__future__"}
+
+    import os
+    import sysconfig
+
+    names = set(sys.builtin_module_names) | {"__future__", "msvcrt"}
+    stdlib_dir = Path(os.path.dirname(os.__file__))
+    for entry in stdlib_dir.iterdir():
+        if entry.name.startswith("_"):
+            continue
+        if entry.is_file() and entry.suffix == ".py":
+            names.add(entry.stem)
+        elif entry.is_dir() and (entry / "__init__.py").is_file():
+            names.add(entry.name)
+    dynload_dir = Path(sysconfig.get_path("platstdlib") or stdlib_dir) / "lib-dynload"
+    if dynload_dir.is_dir():
+        for entry in dynload_dir.iterdir():
+            if entry.is_file() and entry.suffix == ".so":
+                names.add(entry.name.split(".", 1)[0])
+    return names
+
+
 def test_all_skill_python_files_pass_py39_ast_and_stdlib_only_imports() -> None:
-    stdlib_names = set(sys.stdlib_module_names) | {"__future__"}
+    stdlib_names = _stdlib_module_names()
     allowed_roots = stdlib_names | INTERNAL_TOP_LEVEL_MODULES
     py_files = sorted(SKILL_ROOT.rglob("*.py"))
     assert py_files
