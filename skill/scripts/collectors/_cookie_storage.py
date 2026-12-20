@@ -39,6 +39,9 @@ def atomic_write_private_text(
                 handle.write(text)
                 handle.flush()
                 os.fsync(handle.fileno())
+            current = os.lstat(target) if target.exists() or target.is_symlink() else None
+            if current is not None and not stat.S_ISREG(current.st_mode):
+                raise OSError("target is not a regular file")
             os.replace(temporary_path, target)
             temporary_path = None
         except Exception:
