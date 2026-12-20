@@ -342,6 +342,22 @@ def join_hashtags(raw: Any) -> str:
 # ---------------------------------------------------------------------------
 # 单条 Post 归一化（纯函数）
 # ---------------------------------------------------------------------------
+def _validate_finite_duration(duration: Any) -> float | int | None:
+    """Return finite non-negative duration value or None if invalid/missing."""
+    if duration is None or duration == "":
+        return None
+    try:
+        valid = (
+            isinstance(duration, (int, float))
+            and not isinstance(duration, bool)
+            and duration >= 0
+            and math.isfinite(duration)
+        )
+    except OverflowError:
+        valid = False
+    return duration if valid else None
+
+
 def _normalize_post_record(
     raw: dict, *, published_reference_year: int | None = None
 ) -> tuple[dict, list[dict], list[dict]]:
@@ -423,24 +439,12 @@ def _normalize_post_record(
         if derived_status == "partial":
             log_parse_error(field, raw_val)
 
-    duration = raw.get("duration_seconds")
-    if duration is not None and duration != "":
-        try:
-            valid_duration = (
-                isinstance(duration, (int, float))
-                and not isinstance(duration, bool)
-                and duration >= 0
-                and math.isfinite(duration)
-            )
-        except OverflowError:
-            valid_duration = False
-        if not valid_duration:
-            log_parse_error("duration_seconds", duration)
-            if field_visibility.get("duration_seconds") in (None, "visible"):
-                field_visibility["duration_seconds"] = "partial"
-            duration = None
-    else:
-        duration = None
+    raw_duration = raw.get("duration_seconds")
+    duration = _validate_finite_duration(raw_duration)
+    if raw_duration is not None and raw_duration != "" and duration is None:
+        log_parse_error("duration_seconds", raw_duration)
+        if field_visibility.get("duration_seconds") in (None, "visible"):
+            field_visibility["duration_seconds"] = "partial"
 
     platform_metrics = raw.get("platform_metrics")
     if isinstance(platform_metrics, dict):
