@@ -77,7 +77,7 @@ Agent 查看已生成结果时，先读 `delivery-summary.json` 与 `final-respo
 运行时保持 Python 3.9+、零第三方依赖；开发测试要求 Python 3.10+ 和 uv（CI 固定 0.13.1）。开发依赖使用本地 `dev` group，不再提供 `.[dev]` extra；锁文件仅保留已修复的 pytest 9 分支。Python 3.9 运行时使用脚本入口，或 `uv sync --locked --no-dev --python 3.9`，不要在该环境启用测试组。
 
 ```bash
-uv sync --locked --python 3.10
+uv sync --locked --group dev --python 3.10
 source .venv/bin/activate
 python3 -m pytest tests/ -q
 python3 tools/check_markdown_links.py

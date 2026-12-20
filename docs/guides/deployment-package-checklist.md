@@ -11,7 +11,7 @@
 | `.skill` | `SKILL.md`、`VERSION`、`agents/`、`scripts/`、`references/`、`assets/` | 安装到 Agent 运行时 |
 | 仓库 ZIP | 上述内容加 `tests/`、`skill/evals/`、`docs/`、`tools/` | 回归、审计与维护 |
 
-标准 `.skill` 打包器会排除根级 `evals/`；因此不能把它当作"包含完整测试环境"的发布物。`scripts/analysis/{analyze,normalize,render_report}.py` 是 `run_pipeline.py` 与 `collect.py` 在运行时实际 `from analysis.X import ...` 进来的分析引擎子包；0.9.2 由旧的 `scripts/legacy/` 改名而来，目录名现在反映真实职责。`scripts/README.md` 在 0.9.2 起已删除（与 SKILL.md 重复）。
+标准 `.skill` 打包器会排除根级 `evals/`；因此不能把它当作"包含完整测试环境"的发布物。`skill/scripts/analysis/{analyze,normalize,render_report}.py` 是 `run_pipeline.py` 与 `collect.py` 在运行时实际 `from analysis.X import ...` 进来的分析引擎子包（通过 `sys.path` 指向 `scripts/` 目录加载）；0.9.2 由旧的 `scripts/legacy/` 改名而来，目录名现在反映真实职责。`scripts/README.md` 在 0.9.2 起已删除（与 SKILL.md 重复）。
 
 项目维护 Skill、评测数据和仓库测试保留在检出目录中。具体模块见[架构清单](../architecture/STRUCTURE.md)。运行时归档成员由 [tools/package_skill.py](../../tools/package_skill.py) 的允许目录决定。
 
