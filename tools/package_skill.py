@@ -39,7 +39,15 @@ def package_skill(root: Path, output: Path) -> None:
             os.link(candidate, output)
         except (OSError, NotImplementedError) as exc:
             if getattr(exc, "errno", None) == errno.EXDEV:
-                shutil.copy2(candidate, output)
+                try:
+                    shutil.copyfile(candidate, output)
+                except OSError:
+                    try:
+                        output.unlink()
+                    except OSError:
+                        pass
+                    raise
+                os.chmod(output, 0o644)
             else:
                 raise
 

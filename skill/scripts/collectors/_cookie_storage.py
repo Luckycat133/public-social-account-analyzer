@@ -36,20 +36,24 @@ def atomic_write_private_text(
         try:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                fd = -1
                 handle.write(text)
                 handle.flush()
                 os.fsync(handle.fileno())
-            current = os.lstat(target) if target.exists() or target.is_symlink() else None
+            try:
+                current = os.lstat(target)
+            except FileNotFoundError:
+                current = None
             if current is not None and not stat.S_ISREG(current.st_mode):
                 raise OSError("target is not a regular file")
             os.replace(temporary_path, target)
             temporary_path = None
-        except Exception:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            raise
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
     except (OSError, UnicodeError) as exc:
         raise error_type(error_message) from exc
     finally:
