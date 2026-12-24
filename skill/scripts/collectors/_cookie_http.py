@@ -32,10 +32,15 @@ class _RejectRedirects(urllib.request.HTTPRedirectHandler):
 def _request_carries_cookie(request: urllib.request.Request) -> bool:
     if request.has_header("Cookie"):
         return True
-    return any(key.lower() == "cookie" and bool(val) for key, val in request.header_items())
+    header_items = getattr(request, "header_items", None)
+    if callable(header_items):
+        return any(key.lower() == "cookie" and bool(val) for key, val in header_items())
+    return False
 
 
-def _validate_positive_timeout(timeout: float) -> float:
+def _validate_positive_timeout(timeout: float | None) -> float | None:
+    if timeout is None:
+        return None
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("HTTP timeout must be a finite positive number")
     return float(timeout)

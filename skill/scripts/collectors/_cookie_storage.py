@@ -26,10 +26,11 @@ def atomic_write_private_text(
     error_message: str,
 ) -> None:
     """Atomically replace one regular file without following target symlinks."""
-    raw_path = os.fspath(path)
-    if not raw_path or not str(raw_path).strip() or "\x00" in str(raw_path):
-        raise error_type(error_message)
-    if not isinstance(text, str):
+    try:
+        raw_path = os.fspath(path)
+    except TypeError as exc:
+        raise error_type(error_message) from exc
+    if not raw_path or not str(raw_path).strip() or "\x00" in str(raw_path) or not isinstance(text, str):
         raise error_type(error_message)
 
     target = Path(raw_path)
@@ -62,9 +63,7 @@ def atomic_write_private_text(
                 except OSError:
                     pass
             raise
-    except (OSError, UnicodeError, ValueError) as exc:
-        if isinstance(exc, error_type):
-            raise
+    except (OSError, UnicodeError) as exc:
         raise error_type(error_message) from exc
     finally:
         if temporary_path is not None:

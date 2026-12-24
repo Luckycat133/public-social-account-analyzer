@@ -18,7 +18,7 @@ CookieRecords = tuple[dict[str, Any], ...]
 def _clone_cookie_records(records: Any) -> CookieRecords:
     if not isinstance(records, (tuple, list)):
         return ()
-    return tuple(dict(item) for item in records if isinstance(item, dict))
+    return tuple(dict(item) if isinstance(item, dict) else item for item in records)
 
 
 @dataclass(frozen=True)
@@ -63,13 +63,22 @@ ADAPTER_SPECS = (
 )
 
 
-def _constructor_kwargs(spec: AdapterSpec, settings: AdapterSettings) -> dict[str, Any]:
+def _constructor_kwargs(
+    spec_or_platform: AdapterSpec | str, settings: AdapterSettings
+) -> dict[str, Any]:
+    if isinstance(spec_or_platform, AdapterSpec):
+        platform = spec_or_platform.platform
+        supports_fallback = spec_or_platform.supports_browser_fallback
+    else:
+        platform = spec_or_platform
+        supports_fallback = platform != "weibo"
+
     kwargs: dict[str, Any] = {}
-    cookie_attr = f"{spec.platform}_cookie_records"
+    cookie_attr = f"{platform}_cookie_records"
     if hasattr(settings, cookie_attr):
         kwargs["cookie_records"] = _clone_cookie_records(getattr(settings, cookie_attr))
-    fallback_attr = f"{spec.platform}_browser_fallback"
-    if spec.supports_browser_fallback and hasattr(settings, fallback_attr):
+    fallback_attr = f"{platform}_browser_fallback"
+    if supports_fallback and hasattr(settings, fallback_attr):
         kwargs["browser_fallback"] = getattr(settings, fallback_attr)
     return kwargs
 

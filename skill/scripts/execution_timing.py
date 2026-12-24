@@ -20,7 +20,7 @@ def _allocate_largest_remainder_ms(
     remainder_ms = target_total_ms - sum(base_ms.values())
     priority_order = sorted(
         phase_items,
-        key=lambda item: (-(item[1] % _NS_PER_MS), -item[1], item[0]),
+        key=lambda item: (-(item[1] % _NS_PER_MS), item[0]),
     )
     if remainder_ms >= 0:
         rounds, extra = divmod(remainder_ms, len(phase_items))
@@ -38,7 +38,7 @@ def _allocate_largest_remainder_ms(
     }
     scaled_priority = sorted(
         phase_items,
-        key=lambda item: (-((item[1] * target_total_ms) % total_phase_ns), -item[1], item[0]),
+        key=lambda item: (-((item[1] * target_total_ms) % total_phase_ns), item[0]),
     )
     extra = max(0, target_total_ms - sum(scaled_floor.values()))
     bonus_names = {name for name, _ns in scaled_priority[:extra]}
