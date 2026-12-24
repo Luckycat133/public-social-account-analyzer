@@ -70,6 +70,7 @@ public-social-account-analyzer/
     │   │   ├── compare.py                 # 多份冻结分析比较
     │   │   ├── pattern_library.py         # 跨分析内容模式汇总
     │   │   ├── render_report.py           # Markdown + HTML 报告渲染
+    │   │   ├── _report_performance.py     # 高低表现组、双轴与审计表的双格式渲染
     │   │   └── report_charts.py           # 报告图表与仪表盘
     │   ├── run_pipeline.py                # 推荐的不可变分析编排入口
 │   ├── _pipeline_helpers.py           # 流水线纯负载解析与读取辅助
