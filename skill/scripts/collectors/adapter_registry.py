@@ -15,6 +15,12 @@ from typing import Any
 CookieRecords = tuple[dict[str, Any], ...]
 
 
+def _clone_cookie_records(records: Any) -> CookieRecords:
+    if not isinstance(records, (tuple, list)):
+        return ()
+    return tuple(dict(item) for item in records if isinstance(item, dict))
+
+
 @dataclass(frozen=True)
 class AdapterSettings:
     """Process-local collector settings assembled by the CLI entry point."""
@@ -35,6 +41,7 @@ class AdapterSpec:
     platform: str
     module_name: str
     class_name: str
+    supports_browser_fallback: bool = True
 
 
 @dataclass(frozen=True)
@@ -46,30 +53,25 @@ class AdapterLoadResult:
 ADAPTER_SPECS = (
     AdapterSpec("bilibili", "collectors.bilibili", "BilibiliCollector"),
     AdapterSpec("douyin", "collectors.douyin", "DouyinCollector"),
-    AdapterSpec("weibo", "collectors.weibo", "WeiboCollector"),
+    AdapterSpec(
+        "weibo",
+        "collectors.weibo",
+        "WeiboCollector",
+        supports_browser_fallback=False,
+    ),
     AdapterSpec("xiaohongshu", "collectors.xiaohongshu", "XiaohongshuCollector"),
 )
 
 
-def _constructor_kwargs(platform: str, settings: AdapterSettings) -> dict[str, Any]:
-    if platform == "bilibili":
-        return {
-            "browser_fallback": settings.bilibili_browser_fallback,
-            "cookie_records": settings.bilibili_cookie_records,
-        }
-    if platform == "douyin":
-        return {
-            "browser_fallback": settings.douyin_browser_fallback,
-            "cookie_records": settings.douyin_cookie_records,
-        }
-    if platform == "weibo":
-        return {"cookie_records": settings.weibo_cookie_records}
-    if platform == "xiaohongshu":
-        return {
-            "browser_fallback": settings.xiaohongshu_browser_fallback,
-            "cookie_records": settings.xiaohongshu_cookie_records,
-        }
-    return {}
+def _constructor_kwargs(spec: AdapterSpec, settings: AdapterSettings) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {}
+    cookie_attr = f"{spec.platform}_cookie_records"
+    if hasattr(settings, cookie_attr):
+        kwargs["cookie_records"] = _clone_cookie_records(getattr(settings, cookie_attr))
+    fallback_attr = f"{spec.platform}_browser_fallback"
+    if spec.supports_browser_fallback and hasattr(settings, fallback_attr):
+        kwargs["browser_fallback"] = getattr(settings, fallback_attr)
+    return kwargs
 
 
 def load_adapters(settings: AdapterSettings) -> AdapterLoadResult:
@@ -80,7 +82,9 @@ def load_adapters(settings: AdapterSettings) -> AdapterLoadResult:
         try:
             module = importlib.import_module(spec.module_name)
             collector_class = getattr(module, spec.class_name)
-            adapters.append(collector_class(**_constructor_kwargs(spec.platform, settings)))
+            if not callable(collector_class):
+                raise TypeError("collector class is not callable")
+            adapters.append(collector_class(**_constructor_kwargs(spec, settings)))
         except Exception:
             failures.append(spec.platform)
     return AdapterLoadResult(tuple(adapters), tuple(failures))
