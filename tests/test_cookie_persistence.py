@@ -206,6 +206,36 @@ def test_saved_payload_is_valid_json(tmp_path):
     assert parsed[0]["name"] == "sessionid"
 
 
+def test_atomic_write_closes_fd_once_when_replace_fails(monkeypatch, tmp_path):
+    from collectors import _cookie_storage
+    from collectors.platform_cookies import PlatformCookieError
+
+    closed_fds = []
+    real_close = os.close
+
+    def recording_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    def boom_replace(src, dst):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(_cookie_storage.os, "close", recording_close)
+    monkeypatch.setattr(_cookie_storage.os, "replace", boom_replace)
+
+    target = tmp_path / "bilibili-cookies.json"
+    with pytest.raises(PlatformCookieError):
+        _cookie_storage.atomic_write_private_text(
+            target,
+            "[]",
+            error_type=PlatformCookieError,
+            error_message="failed",
+        )
+
+    assert closed_fds == []
+    assert not list(tmp_path.glob(".bilibili-cookies.json.*.tmp"))
+
+
 def test_cached_cookie_for_another_platform_does_not_block_target_run(
     monkeypatch, tmp_path, capsys
 ):
