@@ -1,8 +1,8 @@
 # Migration Plan: Research Output & PRD Source → Skill Project
 
 **Generated:** 2026-08-05  
-**Source Root:** `/Users/jack/Documents/public-social-account-analyzer-workspace/`  
-**Target Root:** `/Users/jack/Documents/public-social-account-analyzer/skill/`
+**Source Root:** `<workspace-root>/`  
+**Target Root:** `<repo-root>/skill/`
 
 ---
 
@@ -190,12 +190,12 @@ Each `references/platform-methods/{platform}.md` will have this structure:
 
 ```bash
 # 0.1 Create target directories
-mkdir -p /Users/jack/Documents/public-social-account-analyzer/docs/research/platform-methods
-mkdir -p /Users/jack/Documents/public-social-account-analyzer/docs
+mkdir -p <repo-root>/docs/research/platform-methods
+mkdir -p <repo-root>/docs
 
 # 0.2 Backup existing target references (optional but recommended)
-cp -r /Users/jack/Documents/public-social-account-analyzer/skill/references \
-      /Users/jack/Documents/public-social-account-analyzer/skill/references.backup.$(date +%Y%m%d)
+cp -r <repo-root>/skill/references \
+      <repo-root>/skill/references.backup.$(date +%Y%m%d)
 ```
 
 ### Phase 1: Create Platform Methods (Merge 5 Sources → 4 Files)

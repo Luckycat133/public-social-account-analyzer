@@ -764,7 +764,7 @@ if __name__ == "__main__":
 #
 # Terminal A — start the service:
 #
-#   $ cd /Users/jack/Documents/public-social-account-analyzer/skill/scripts
+#   $ cd <repo-root>/skill/scripts
 #   $ python sign_server.py
 #   INFO:     Started server process [12345]
 #   INFO:     Waiting for application startup.

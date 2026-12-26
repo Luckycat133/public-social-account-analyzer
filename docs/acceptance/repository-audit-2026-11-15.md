@@ -59,7 +59,7 @@ P0/P1 是项目能力优先级，不是生产认证。B站/抖音的完整采集
 
 ### F-04 / P1：归档验收依赖个人环境
 
-**证据**：`tests/test_skill_package_manifest.py` 定义 6 个测试，其中实际打包用例通过 `pytest.mark.skipif` 检查 `/Users/jack/.agents/skills/skill-creator/scripts/package_skill.py`。文件不存在即跳过，因此该环境的 pytest 全绿不能单独证明真实归档经过验证。
+**证据**：`tests/test_skill_package_manifest.py` 定义 6 个测试，其中实际打包用例通过 `pytest.mark.skipif` 检查 `<home>/.agents/skills/skill-creator/scripts/package_skill.py`。文件不存在即跳过，因此该环境的 pytest 全绿不能单独证明真实归档经过验证。
 
 旧 skill 还要求对解包目录全文 grep `evals/|tests/|docs/|tools/|workspace/` 为空，但 skill 自身就含这些说明文本；这不是正确的归档成员检查。应检查 ZIP entry 的路径、类型和必要文件，再做独立解包启动验证。
 
