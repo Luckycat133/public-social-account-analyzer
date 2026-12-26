@@ -1,15 +1,17 @@
 """Offline production-call regressions through the real urllib opener chain."""
 from email.message import Message
 import io
+import math
 import socket
 import traceback
+import urllib.error
 import urllib.parse
 import urllib.request
 import urllib.response
 
 import pytest
 
-from collectors import weibo, xiaohongshu
+from collectors import _cookie_http, _cookie_storage, weibo, xiaohongshu
 
 
 _SENTINEL = "offline-cookie-sentinel-not-a-real-session"
@@ -154,3 +156,90 @@ def test_public_collector_uses_cookie_redirect_boundary(module, url, error_type,
     assert seen[0][1] == "session=" + _SENTINEL
     assert raised.value.stop_reason == module.ACCESS_RESTRICTED
     assert _SENTINEL not in str(raised.value)
+
+
+def test_fetch_platform_text_rejects_oversized_response(monkeypatch):
+    class _OversizedResponse:
+        def __init__(self, payload):
+            self._buf = io.BytesIO(payload)
+
+        def read(self, size=-1):
+            return self._buf.read(size)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(
+        _cookie_http,
+        "open_platform_request",
+        lambda request, *, platform, timeout: _OversizedResponse(b"x" * 32),
+    )
+    with pytest.raises(ValueError, match="exceeded maximum size"):
+        _cookie_http.fetch_platform_text(
+            "https://weibo.com/ajax/profile/info?uid=123456",
+            platform="weibo",
+            headers={},
+            error_type=weibo.WeiboError,
+            platform_label="微博",
+            max_bytes=16,
+        )
+
+
+def test_cookie_http_rejects_nonfinite_timeout_and_closes_httperror_stream(monkeypatch):
+    req = urllib.request.Request("https://weibo.com/ajax/profile/info?uid=123456")
+    for bad_timeout in (0, -5, math.nan, math.inf, True):
+        with pytest.raises(ValueError, match="timeout"):
+            _cookie_http.open_platform_request(req, platform="weibo", timeout=bad_timeout)
+
+    closed = []
+
+    class _TrackableStream(io.BytesIO):
+        def close(self):
+            closed.append(True)
+            super().close()
+
+    def raise_429(request, *, platform, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url, 429, "Too Many Requests", Message(), _TrackableStream(b"rate")
+        )
+
+    monkeypatch.setattr(_cookie_http, "open_platform_request", raise_429)
+    with pytest.raises(weibo.WeiboError) as exc_info:
+        _cookie_http.fetch_platform_text(
+            "https://weibo.com/ajax/profile/info?uid=123456",
+            platform="weibo",
+            headers={"cookie": "stale=1"},
+            cookie_records=_COOKIES,
+            error_type=weibo.WeiboError,
+            platform_label="微博",
+        )
+    assert exc_info.value.stop_reason == weibo.RATE_LIMITED
+    assert closed == [True]
+
+
+def test_cookie_storage_avoids_double_fd_close_on_surrogate_encode_error(tmp_path, monkeypatch):
+    import os as _os
+
+    real_close = _os.close
+    closed_fds = []
+
+    def tracking_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(_cookie_storage.os, "close", tracking_close)
+    target = tmp_path / "cookies.json"
+    with pytest.raises(ValueError, match="写入失败"):
+        _cookie_storage.atomic_write_private_text(
+            target,
+            "\ud800",
+            error_type=ValueError,
+            error_message="写入失败",
+        )
+    # os.fdopen owns and closes the descriptor once; os.close(fd) must not double-close it.
+    assert closed_fds == []
+    assert not target.exists()
+    assert list(tmp_path.glob("*.tmp")) == []

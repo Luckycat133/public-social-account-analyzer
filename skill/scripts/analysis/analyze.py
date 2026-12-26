@@ -239,6 +239,33 @@ def load_posts(task_dir: str) -> List[Dict[str, Any]]:
 
 
 
+def _check_bilibili_normalized_source(task_dir: str, profile: Any) -> None:
+    def uid(value: Any) -> Optional[str]:
+        if type(value) is int and value > 0:
+            return str(value)
+        if isinstance(value, str) and value.isascii() and value.isdecimal():
+            return value.lstrip("0") or None
+        return None
+
+    if not isinstance(profile, dict) or profile.get("platform") != "bilibili":
+        return
+    expected = uid(profile.get("account_id"))
+    if expected is None:
+        return
+    try:
+        coverage = json.loads(
+            (Path(task_dir) / "normalized-coverage.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return  # Historical or unbound input remains supported.
+    source = coverage.get("profile") if isinstance(coverage, dict) else None
+    if not isinstance(source, dict) or source.get("platform") != "bilibili":
+        return
+    actual = uid(source.get("account_id"))
+    if actual is not None and actual != expected:
+        raise ValueError("归一化来源的 B 站账号 UID 与当前 profile 不一致")
+
+
 def load_task_params(task_dir: str, args: argparse.Namespace) -> Dict[str, Any]:
     params: Dict[str, Any] = {}
     for name in ("task.json", "task-params.json", "source/task.json"):
@@ -727,6 +754,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     profile = load_profile(task_dir)
+    try:
+        _check_bilibili_normalized_source(task_dir, profile)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     normalized_rows = load_posts(task_dir)
     task_params = load_task_params(task_dir, args)
     comments_payload: bytes | None = None

@@ -27,7 +27,7 @@ from ._constants import (
 from ._cookie_http import fetch_platform_text
 from ._utils import (
     extract_hashtags as _extract_hashtags,
-    in_date_range,
+    post_in_requested_window,
     now_iso as _now_iso,
     optional_public_bool,
     parse_int as _int,
@@ -389,13 +389,14 @@ class WeiboCollector(BaseCollector):
             raise WeiboError(ACCOUNT_UNAVAILABLE, "微博 profile/info 未返回用户信息")
         followers = _int(user.get("followers_count"))
         post_count = _int(user.get("statuses_count"))
+        verification = user.get("verified")
         raw = {
             "platform": PLATFORM,
             "account_id": str(user.get("id") or uid),
             "account_name": user.get("screen_name"),
             "profile_url": canonical_url,
             "bio": user.get("description"),
-            "verified": bool(user.get("verified")),
+            "verified": optional_public_bool(verification),
             "followers": followers,
             "post_count": post_count,
             "level": None,
@@ -408,7 +409,11 @@ class WeiboCollector(BaseCollector):
             },
             "collected_at": _now_iso(),
         }
-        raw["field_visibility"] = visibility_map(raw, ("followers", "post_count"))
+        raw["field_visibility"] = visibility_map(raw, ("followers", "post_count", "verified"))
+        if raw["verified"] is None and verification is not None and not (
+            isinstance(verification, str) and not verification.strip()
+        ):
+            raw["field_visibility"]["verified"] = "partial"
         return self.normalize_profile(raw)
 
     def collect_post_list(
@@ -422,6 +427,7 @@ class WeiboCollector(BaseCollector):
         uid = self._resolve_uid(url)
         out: list[dict[str, Any]] = []
         seen: set[str] = set()
+        unresolved_dates: set[str] = set()
         page = 1
         while len(out) < limit and page <= 50:
             data = self._get_json(
@@ -434,15 +440,25 @@ class WeiboCollector(BaseCollector):
                 bid = str(it.get("id") or it.get("bid") or "")
                 if not bid or bid in seen:
                     continue
-                seen.add(bid)
                 raw = _build_post_raw(it, uid)
-                if not in_date_range(raw.get("published_at"), date_range, allow_unknown=True):
+                matches = post_in_requested_window(raw, date_range)
+                if matches is None:
+                    unresolved_dates.add(bid)
+                    continue
+                unresolved_dates.discard(bid)
+                seen.add(bid)
+                if not matches:
                     continue
                 out.append(self.normalize_post(raw))
                 if len(out) >= limit:
                     break
             page += 1
             time.sleep(1.0)
+        if unresolved_dates and len(out) < limit:
+            error = WeiboError(PARSER_FAILED, "部分作品无法判断是否落在指定日期范围")
+            error.partial_posts = out
+            error.diagnostic_code = "PUBLICATION_DATE_UNKNOWN"
+            raise error
         if not out:
             raise WeiboError(NO_PUBLIC_CONTENT, f"微博账号 {uid} 无公开博文")
         return out[:limit]

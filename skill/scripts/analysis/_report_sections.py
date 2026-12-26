@@ -1,4 +1,4 @@
-"""Markdown and HTML section builders for overview, cadence, metrics dashboard, decision summary, and performance."""
+"""Markdown and HTML overview, cadence, metrics, and decision-summary sections."""
 from __future__ import annotations
 
 from collections import Counter
@@ -31,6 +31,18 @@ from analysis._report_html import (
     link_md,
     md_escape_text,
     md_table,
+)
+from analysis._report_performance import (
+    _main_metric_text as _main_metric_text,
+    _relative_to_main_median as _relative_to_main_median,
+    _render_perf_group as _render_perf_group,
+    _performance_metric_context as _performance_metric_context,
+    _performance_provenance_context as _performance_provenance_context,
+    _append_performance_note as _append_performance_note,
+    _performance_axes_block as _performance_axes_block,
+    _build_performance_section as _build_performance_section,
+    build_high_performance as build_high_performance,
+    build_low_performance as build_low_performance,
 )
 from analysis._report_patterns import _status_count_rows
 from analysis.report_charts import (
@@ -398,6 +410,13 @@ def build_publish_cadence(analysis) -> tuple[str, str]:
     if cadence_note:
         md += f"\n\n> {md_escape_text(cadence_note)}"
         html += f'<p class="note">{h_esc(cadence_note)}</p>'
+    intensity = cad.get("seasonal_intensity")
+    if inference_allowed and intensity is not None:
+        seasonality = f"季节性强度（月发布量变异系数）：{fmt_float(intensity, 4)}。"
+        if 0 < len(cad.get("monthly_distribution") or {}) < 3:
+            seasonality += "样本覆盖不足 3 个月，季节性结论置信度有限。"
+        md += f"\n\n> {seasonality}"
+        html += f'<p class="note">{h_esc(seasonality)}</p>'
     if ww:
         html += '<p class="note">工作日 / 周末分布</p>' + html_table(
             ["类别", "数量", "占比"],
@@ -469,8 +488,7 @@ def build_metrics_dashboard(analysis) -> tuple[str, str]:
             fmt_pct(d.get("missing_rate")),
         ])
     md = md_table(headers, rows) if rows else EMPTY_MD
-    html = html_table(headers, [[Raw(h_esc(c)) if i == 0 else Raw(h_esc(c))
-                                 for i, c in enumerate(r)] for r in rows]) if rows else EMPTY_HTML
+    html = html_table(headers, [[Raw(h_esc(c)) for c in r] for r in rows]) if rows else EMPTY_HTML
 
     # 互动率（分母透明，四分法分列呈现）
     er_defs = [
@@ -544,7 +562,8 @@ def build_decision_summary(analysis) -> tuple[str, str]:
         if isinstance(analysis.get("metric_summary"), dict)
         else {}
     )
-    main_metric = meta.get("main_sort_metric")
+    sort_metric = meta.get("main_sort_metric")
+    main_metric = sort_metric
     if not isinstance(metric_summary.get(main_metric), dict):
         main_metric = "views" if isinstance(metric_summary.get("views"), dict) else None
     if main_metric is None:
@@ -575,9 +594,21 @@ def build_decision_summary(analysis) -> tuple[str, str]:
             )
         evidence_md: object = f"analysis.json · metric_summary.{main_metric}"
         evidence_html: object = evidence_md
-        high = analysis.get("high_performance")
-        if isinstance(high, list) and high and isinstance(high[0], dict):
-            top = high[0]
+        # The primary performance list may rank engagement while this row
+        # displays reach. Select evidence on the same metric as the peak.
+        high = analysis.get("high_performance") if main_metric == sort_metric else None
+        if main_metric == "views" and main_metric != sort_metric:
+            axes = analysis.get("performance_axes")
+            reach = axes.get("reach") if isinstance(axes, dict) else None
+            if isinstance(reach, dict) and reach.get("main_metric") == "views":
+                high = reach.get("high")
+        top = high[0] if isinstance(high, list) and high else None
+        if (
+            isinstance(top, dict)
+            and top.get("main_metric", main_metric) == main_metric
+            and top.get("value") is not None
+            and top.get("value") == metric_stats.get("maximum")
+        ):
             reference_md, reference_html = _performance_reference(
                 top,
                 meta.get("platform"),
@@ -669,186 +700,3 @@ def build_decision_summary(analysis) -> tuple[str, str]:
         + f'<p class="note">{h_esc(note)}</p>'
     )
     return markdown, html
-
-
-def _main_metric_text(record, main_metric, metric_label) -> str:
-    metric = record.get("main_metric") or main_metric
-    label = metric_label or (METRIC_LABELS.get(metric, metric) if metric else "—")
-    metrics = record.get("metrics") if isinstance(record.get("metrics"), dict) else {}
-    raw_value = record.get("value") if "value" in record else metrics.get(metric)
-    metric_name = str(metric) if metric else "—"
-    return f"{label}: {fmt_metric(raw_value)} ({metric_name})"
-
-
-def _relative_to_main_median(record, main_metric) -> str:
-    value = record.get("relative_to_main_median")
-    if value is None:
-        relative_performance = record.get("relative_performance")
-        if isinstance(relative_performance, dict) and main_metric:
-            value = relative_performance.get(main_metric)
-    return fmt_float(value, 4)
-
-
-def _render_perf_group(
-    group,
-    main_metric: str | None = None,
-    metric_label: str | None = None,
-    default_platform=None,
-    default_collection_source=None,
-) -> tuple[str, str]:
-    if not isinstance(group, list) or not group:
-        return EMPTY_MD, EMPTY_HTML
-
-    headers = [
-        "排名",
-        "post_id",
-        "内容",
-        "URL 类型 / 证据",
-        "发布时间",
-        "主指标名称与值",
-        "relative_to_main_median",
-        "完整 metrics",
-        "collected_at",
-    ]
-    rows_md, rows_html = [], []
-    for p in group:
-        if not isinstance(p, dict):
-            continue
-        pid = p.get("post_id") or "—"
-        display = p.get("title") or pid
-        pub = p.get("published_at") or "—"
-        md_reference, html_reference = _performance_reference(
-            p, default_platform, default_collection_source
-        )
-        main_metric_text = _main_metric_text(p, main_metric, metric_label)
-        relative = _relative_to_main_median(p, p.get("main_metric") or main_metric)
-        metrics_text = _metrics_contract_text(p.get("metrics"))
-        collected_at = p.get("collected_at") or "—"
-        rows_md.append(
-            [
-                fmt_int(p.get("rank")),
-                pid,
-                display,
-                md_reference,
-                pub,
-                main_metric_text,
-                relative,
-                metrics_text,
-                collected_at,
-            ]
-        )
-        rows_html.append(
-            [
-                fmt_int(p.get("rank")),
-                pid,
-                display,
-                html_reference,
-                pub,
-                main_metric_text,
-                relative,
-                metrics_text,
-                collected_at,
-            ]
-        )
-    if not rows_md:
-        return EMPTY_MD, EMPTY_HTML
-    return md_table(headers, rows_md), html_table(headers, rows_html)
-
-
-
-def _performance_metric_context(analysis) -> tuple[str | None, str | None, str | None]:
-    meta = analysis.get("meta", {}) if isinstance(analysis, dict) else {}
-    performance_meta = (
-        analysis.get("performance_meta", {}) if isinstance(analysis, dict) else {}
-    )
-    main_metric = meta.get("main_sort_metric")
-    metric_label = None
-    if meta.get("collection_source") == "douyin_search_index" and main_metric == "likes":
-        metric_label = "索引可见点赞"
-    metric_note = performance_meta.get("metric_note")
-    if not isinstance(metric_note, str) or not metric_note.strip():
-        metric_note = None
-    return main_metric, metric_label, metric_note
-
-
-def _performance_provenance_context(analysis) -> tuple[object, object]:
-    meta = analysis.get("meta", {}) if isinstance(analysis, dict) else {}
-    return meta.get("platform"), meta.get("collection_source")
-
-
-def _append_performance_note(md: str, html: str, note: str | None) -> tuple[str, str]:
-    if note is None:
-        return md, html
-    return (
-        md + f"\n\n> 指标口径：{md_escape_text(note)}",
-        html + f'<p class="note">指标口径：{h_esc(note)}</p>',
-    )
-
-
-def _performance_axes_block(analysis) -> tuple[str, str]:
-    axes = analysis.get("performance_axes") if isinstance(analysis, dict) else None
-    if not isinstance(axes, dict):
-        return "", ""
-    reach = axes.get("reach") or {}
-    efficiency = axes.get("engagement_efficiency") or {}
-    floor = efficiency.get("denominator_floor")
-    floor_label = "—" if floor is None else fmt_float(floor, 2)
-    md = (
-        "**双轴表现口径**\n\n"
-        f"- 触达轴：views；状态 {md_escape_text(reach.get('status') or 'unknown')}；"
-        f"实测 {reach.get('measured_count', 0)} 条。\n"
-        f"- 互动效率轴：view_based_engagement_rate；状态 "
-        f"{md_escape_text(efficiency.get('status') or 'unknown')}；"
-        f"仅纳入 views ≥ {floor_label} 的记录，排除小分母 "
-        f"{efficiency.get('excluded_small_denominator_count', 0)} 条。"
-    )
-    html = (
-        '<p class="note">双轴表现口径</p><ul class="tight">'
-        f"<li>触达轴：views；状态 {h_esc(reach.get('status') or 'unknown')}；"
-        f"实测 {reach.get('measured_count', 0)} 条。</li>"
-        f"<li>互动效率轴：view_based_engagement_rate；状态 "
-        f"{h_esc(efficiency.get('status') or 'unknown')}；仅纳入 views ≥ "
-        f"{h_esc(floor_label)} 的记录，排除小分母 "
-        f"{efficiency.get('excluded_small_denominator_count', 0)} 条。</li></ul>"
-    )
-    return md, html
-
-
-def _build_performance_section(
-    analysis, *, group_key: str, pattern_group: str, selection_desc: str, group_label: str, take_tail: bool = False
-) -> tuple[str, str, str | None]:
-    main_metric, metric_label, metric_note = _performance_metric_context(analysis)
-    platform, collection_source = _performance_provenance_context(analysis)
-    items = analysis.get(group_key)
-    display_items = (
-        (items[-REPORT_REPRESENTATIVE_LIMIT:] if take_tail else items[:REPORT_REPRESENTATIVE_LIMIT])
-        if isinstance(items, list)
-        else items
-    )
-    md, html = _render_perf_group(display_items, main_metric, metric_label, platform, collection_source)
-    if isinstance(items, list) and items:
-        audit = f"正文展示{selection_desc} {len(display_items)} 条；完整{group_label}共 {len(items)} 条，完整证据保存在 analysis.json。"
-        md, html = _append_report_block(md, html, f"> {audit}", f'<p class="note">{audit}</p>')
-    p_md, p_html = _business_patterns_block(analysis, pattern_group)
-    md, html = _append_report_block(md, html, p_md, p_html)
-    return md, html, metric_note
-
-
-def build_high_performance(analysis) -> tuple[str, str]:
-    md, html, metric_note = _build_performance_section(
-        analysis, group_key="high_performance", pattern_group="high", selection_desc="最具代表性的", group_label="高表现组"
-    )
-    axes_md, axes_html = _performance_axes_block(analysis)
-    md, html = _append_report_block(md, html, axes_md, axes_html)
-    radar = svg_high_low_radar(analysis.get("high_performance"), analysis.get("low_performance"), METRIC_FIELDS)
-    if radar:
-        md += "\n\n**高低表现指标对比（雷达图）**\n\n> 说明：以各组在各指标上的均值按列最大值归一化，仅作形态对比，不构成因果结论。"
-        html += '<p class="note">高低表现指标对比（雷达图）</p>' + radar
-    return _append_performance_note(md, html, metric_note)
-
-
-def build_low_performance(analysis) -> tuple[str, str]:
-    md, html, metric_note = _build_performance_section(
-        analysis, group_key="low_performance", pattern_group="low", selection_desc="差异最明显的", group_label="低表现组", take_tail=True
-    )
-    return _append_performance_note(md, html, metric_note)

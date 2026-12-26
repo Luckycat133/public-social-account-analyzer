@@ -70,8 +70,12 @@ public-social-account-analyzer/
     │   │   ├── compare.py                 # 多份冻结分析比较
     │   │   ├── pattern_library.py         # 跨分析内容模式汇总
     │   │   ├── render_report.py           # Markdown + HTML 报告渲染
+    │   │   ├── _report_performance.py     # 高低表现组、双轴与审计表的双格式渲染
     │   │   └── report_charts.py           # 报告图表与仪表盘
     │   ├── run_pipeline.py                # 推荐的不可变分析编排入口
+│   ├── _pipeline_helpers.py           # 流水线纯负载解析与读取辅助
+│   ├── _pipeline_stages.py            # 流水线阶段状态、报告与校验辅助
+│   ├── _pipeline_cli.py               # 流水线 CLI 参数解析与分发
     │   ├── immutable_workspace.py         # create-only 提交与核验协议
     │   ├── execution_timing.py            # 结构化总耗时与阶段耗时
     │   ├── skill_metadata.py              # 包内 VERSION 与 SKILL.md 摘要
@@ -178,6 +182,9 @@ public-social-account-analyzer/
 | `collect_douyin_authorized.py` | 账号本人授权入口：同次 OAuth 的 token + open_id 身份回证与官方公开视频分页 | `run()` · `main()` |
 | `import_index_snapshot.py` | 将 Agent 已核验的公开索引证据导入为非穷尽、可审计采集提交 | `run()` · `main()` |
 | `run_pipeline.py` | 推荐分析入口：只读核验采集提交，在新目录完成归一化、分析、渲染、验证与提交 | `run_pipeline()` · `main()` |
+| `_pipeline_helpers.py` | 流水线 JSON/JSONL 负载解析与读取辅助 | `_helper_json_object()` · `_helper_read_results_bytes()` |
+| `_pipeline_stages.py` | 流水线阶段状态、交付摘要、报告生成与校验辅助 | `_stage_run_phase()` · `_stage_validate_output_payloads()` |
+| `_pipeline_cli.py` | 流水线 CLI 参数解析与分发 | `build_pipeline_parser()` · `dispatch_pipeline_cli()` |
 | `analysis/normalize.py` | 各平台原始字段 → 统一数据模型；内存 API 由流水线使用，legacy CLI 不修改已密封工作区 | `normalize_in_memory()` · `normalize_post()` · `dedup_posts()` |
 | `analysis/analyze.py` | 确定性指标，以及 taxonomy、business-insight 与 comment-insight prompt/result 严格合同；无 LLM、无网络 | `analyze_in_memory()` · `build_taxonomy_prompt()` · `validate_business_insight_results()` · `validate_comment_insight_results()` |
 | `analysis/render_report.py` | 从已校验对象生成同合同的 Markdown 与 HTML 报告 | `render_in_memory()` · `build_metrics_dashboard()` · `build_strategy()` |

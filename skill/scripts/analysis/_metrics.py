@@ -114,10 +114,18 @@ def parse_dt(v: Any) -> Optional[datetime]:
     return dt
 
 
-def format_published_at_for_boundary(post: Dict[str, Any]) -> Optional[str]:
-    """Format a sample-boundary timestamp without inventing midnight precision."""
+def _known_published_at(post: Dict[str, Any]) -> Optional[datetime]:
+    """Use known publication dates, not compatibility timestamps marked unknown."""
     published_at = post.get("published_at")
-    if not isinstance(published_at, datetime):
+    if isinstance(published_at, datetime) and post.get("published_at_precision") != "unknown":
+        return published_at
+    return None
+
+
+def format_published_at_for_boundary(post: Dict[str, Any]) -> Optional[str]:
+    """Format a known sample-boundary date without inventing midnight precision."""
+    published_at = _known_published_at(post)
+    if published_at is None:
         return None
     if post.get("published_at_precision") == "date":
         return published_at.date().isoformat()
@@ -217,9 +225,9 @@ def filter_task_date_window(
     return [
         post
         for post in posts
-        if isinstance(post.get("published_at"), datetime)
-        and (lower is None or post["published_at"] >= lower)
-        and (upper is None or post["published_at"] <= upper)
+        if (published_at := _known_published_at(post)) is not None
+        and (lower is None or published_at >= lower)
+        and (upper is None or published_at <= upper)
     ]
 
 

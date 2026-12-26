@@ -526,3 +526,104 @@ def test_reversed_collection_range_fails_before_workspace_creation(
 
     assert rc == 2
     assert not out.exists()
+
+
+@pytest.mark.parametrize("raw, expected, precision", [
+    ("2026-07-05", "2026-07-05T00:00:00+08:00", "date"),
+    ("2026-7-5", "2026-07-05T00:00:00+08:00", "date"),
+    ("2026年7月5日", "2026-07-05T00:00:00+08:00", "date"),
+    ("7月5日", "2026-07-05T00:00:00+08:00", "date"),
+    ("2026-7-5 0:00:00", "2026-07-05T00:00:00+08:00", "datetime"),
+    ("2026-07-05T00:00:00Z", "2026-07-05T00:00:00+00:00", "datetime"),
+    ("2026年7月5日 13:40:12", "2026-07-05T13:40:12+08:00", "datetime"),
+    ("7月5日 09:20", "2026-07-05T09:20:00+08:00", "datetime"),
+    ("2026年7月5日0：00", "2026-07-05T00:00:00+08:00", "datetime"),
+    ("2026年7月5日 25:01", None, "unknown"),
+    ("7月5日 09:99", None, "unknown"),
+    ("2026年2月30日", None, "unknown"),
+])
+def test_publication_precision_matches_the_parsed_input(raw, expected, precision):
+    post, errors = normalize.normalize_post(
+        {"platform": "bilibili", "post_id": "BVfixture", "published_at": raw,
+         "collection_status": "SUCCESS"},
+        published_reference_year=2026,
+    )
+    assert post["published_at"] == expected
+    assert post["published_at_precision"] == precision
+    assert bool(errors) == (expected is None)
+
+
+@pytest.mark.parametrize("declared", ["date", "unknown"])
+def test_publication_precision_preserves_declared_source_precision(declared):
+    post, _ = normalize.normalize_post({
+        "platform": "bilibili",
+        "post_id": "BVfixture",
+        "published_at": "2026-07-05T00:00:00+08:00",
+        "platform_metrics": {"published_at_precision": declared},
+        "collection_status": "SUCCESS",
+    })
+    assert post["published_at_precision"] == declared
+
+
+def test_legacy_calendar_dates_do_not_invent_report_hours():
+    from analysis import report_charts
+
+    raw_dates = [
+        ("BVchinese", "2026年7月5日"),
+        ("BVunpadded", "2026-7-6"),
+        ("BVmonthday", "7月7日"),
+        ("BVmidnight", "2026-07-08T00:00:00+08:00"),
+        ("BVdaytime", "2026-07-09T13:30:00+08:00"),
+    ]
+    profile = {"platform": "bilibili", "account_name": "合成示例", "account_id": "246810"}
+    raw = [
+        {"platform": "bilibili", "post_id": identifier,
+         "post_url": f"https://www.bilibili.com/video/{identifier}",
+         "published_at": stamp, "title": "示例", "views": 100,
+         "collection_status": "SUCCESS"}
+        for identifier, stamp in raw_dates
+    ]
+    payload = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in raw)
+    normalized = normalize.normalize_in_memory(profile, payload)
+    csv_rows = list(csv.DictReader(io.StringIO(normalized.csv_text, newline="")))
+    assert [row["published_at_precision"] for row in csv_rows] == [
+        "date", "date", "date", "datetime", "datetime",
+    ]
+
+    report_data = analyze.analyze_in_memory(
+        profile, csv_rows,
+        {"task_id": "date-precision-smoke", "platform": "bilibili",
+         "task_status": "COMPLETED", "requested_limit": len(raw)},
+    ).analysis
+    cadence = report_data["publish_cadence"]
+    assert cadence["time_precision"] == {"datetime": 2, "date_only": 3, "unknown": 0}
+    assert sum(cadence["weekday_distribution"].values()) == 5
+    assert cadence["monthly_distribution"] == {"2026-07": 5}
+    assert {h: n for h, n in cadence["hour_distribution"].items() if n} == {"0": 1, "13": 1}
+    assert cadence["median_interval_hours"] is cadence["longest_gap_hours"] is None
+    assert "3 条仅有日期精度" in cadence["note"]
+    points = report_charts.svg_timeline_scatter(report_data["posts"])
+    assert "BVmidnight" in points and "BVdaytime" in points
+    assert all(identifier not in points for identifier, _ in raw_dates[:3])
+
+
+@pytest.mark.parametrize("raw", [-1, -0.25, "-1赞", "−1", "－2.5万"])
+def test_negative_metrics_are_not_exact_counts(raw):
+    assert normalize.parse_metric(raw) == (None, "partial")
+
+
+def test_negative_counts_do_not_create_engagement_or_hide_true_zero():
+    raw = {"platform": "bilibili", "post_id": "negative-counts", "views": 100,
+           "likes": "－12", "comments": -5, "shares": -0.5}
+    row, _ = normalize.normalize_post(raw)
+    for field in ("likes", "comments", "shares"):
+        assert row[field] is None
+        assert row["_visibility"][field] == "partial"
+    rate = analyze.compute_engagement(analyze.build_posts([row]), {})["view_based_engagement_rate"]
+    assert rate["median"] is None
+    assert rate["count"] == 0
+    raw["favorites"] = 0
+    row, _ = normalize.normalize_post(raw)
+    rate = analyze.compute_engagement(analyze.build_posts([row]), {})["view_based_engagement_rate"]
+    assert rate["median"] == 0
+    assert rate["count"] == 1

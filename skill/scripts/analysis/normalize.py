@@ -22,7 +22,7 @@ import re
 import sys
 import math
 from dataclasses import dataclass
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from typing import Any, Optional
 
 from immutable_workspace import WorkspaceError, reject_sealed_workspace
@@ -143,30 +143,43 @@ def parse_metric(raw: Any) -> tuple[Optional[int], str]:
     if isinstance(raw, bool):
         return (None, "hidden")
     if isinstance(raw, int):
-        return (raw, "visible")
+        return (raw, "visible") if raw >= 0 else (None, "partial")
     if isinstance(raw, float):
         if math.isnan(raw) or math.isinf(raw):
             return (None, "hidden")
-        return (int(raw), "visible")
+        return (int(raw), "visible") if raw >= 0 and raw.is_integer() else (None, "partial")
 
-    s = str(raw).strip()
+    if not isinstance(raw, str):
+        return (None, "partial")
+    s = raw.strip().replace("−", "-").replace("－", "-")
     if s == "":
         return (None, "hidden")
 
-    mult = 1
-    if "亿" in s:
-        mult = 100_000_000
-    elif "万" in s:
-        mult = 10_000
+    # A threshold is displayed evidence, but not an exact count. In particular,
+    # stripping the '+' or inequality before parsing would promote a lower bound.
+    # Textual bounds and percentages also cannot establish an exact event count.
+    if re.search(
+        r"[<>≤≥＜＞]\s*=?\s*[0-9]|[0-9]\s*[万亿]?\s*[+＋]|[%％‰]|百分之|"
+        r"超过|超出|高于|大于|至少|不少于|以上|不足|低于|少于|小于|至多|不满|以下|以内|起步",
+        s,
+    ):
+        return (None, "partial")
 
-    # 仅保留数字、小数点与负号，去掉 "赞" / "播放" / 逗号 / 空格等噪声。
-    cleaned = re.sub(r"[^0-9.-]", "", s)
-    if cleaned in ("", "."):
-        # 字段出现但无可用数字 → 部分可见。
+    # Accept one displayed quantity (including grouped thousands), not a range or joined counters.
+    number = r"-?(?:(?:[0-9]{1,3}(?:[,， \u00a0\u202f][0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)"
+    tokens = re.findall(number, s)
+    if len(tokens) != 1:
+        return (None, "partial")
+    scale = 8 if "亿" in s else 4 if "万" in s else 0
+    whole, _, fraction = re.sub(r"[,，\s]", "", tokens[0]).partition(".")
+    # Shift decimal digits exactly. Fractional events are not observed counts;
+    # binary float/round would fabricate an integer or change a long count.
+    fraction = fraction.rstrip("0")
+    if len(fraction) > scale:
         return (None, "partial")
     try:
-        value = int(round(float(cleaned) * mult))
-        return (value, "visible")
+        count = int((whole or "0") + fraction.ljust(scale, "0"))
+        return (count, "visible") if 0 <= count <= sys.float_info.max else (None, "partial")
     except ValueError:
         return (None, "partial")
 
@@ -181,18 +194,24 @@ def parse_time(raw: Any, *, reference_year: int | None = None) -> Optional[datet
     "YYYY-MM-DD"、"YYYY年M月D日"、"M月D日"（优先取参考年）。
     不可解析 → None。
     """
-    if raw is None:
-        return None
+    return _parse_time_with_precision(raw, reference_year=reference_year)[0]
+
+
+def _parse_time_with_precision(
+    raw: Any, *, reference_year: int | None = None
+) -> tuple[Optional[datetime], str]:
+    if raw is None or isinstance(raw, bool):
+        return None, "unknown"
     if isinstance(raw, (int, float)):
         # 数值视为 Unix 秒级时间戳（容错）。
         try:
-            return datetime.fromtimestamp(int(raw), tz=CST)
+            return datetime.fromtimestamp(raw, tz=CST), "datetime"
         except (ValueError, OverflowError, OSError):
-            return None
+            return None, "unknown"
 
     s = str(raw).strip()
     if not s:
-        return None
+        return None, "unknown"
 
     # 1) ISO 8601 —— 先规范化 "Z" 后缀。
     candidate = s
@@ -202,7 +221,13 @@ def parse_time(raw: Any, *, reference_year: int | None = None) -> Optional[datet
         dt = datetime.fromisoformat(candidate)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=CST)
-        return dt
+        # fromisoformat also pads date-only ISO input to midnight. Check
+        # the input format, not whether the resulting hour happens to be zero.
+        try:
+            date.fromisoformat(candidate)
+        except ValueError:
+            return dt, "datetime"
+        return dt, "date"
     except ValueError:
         pass
 
@@ -215,7 +240,7 @@ def parse_time(raw: Any, *, reference_year: int | None = None) -> Optional[datet
             return datetime(
                 int(m.group(1)), int(m.group(2)), int(m.group(3)),
                 int(m.group(4)), int(m.group(5)), int(m.group(6)), tzinfo=CST,
-            )
+            ), "datetime"
         except ValueError:
             pass
 
@@ -226,32 +251,28 @@ def parse_time(raw: Any, *, reference_year: int | None = None) -> Optional[datet
             return datetime(
                 int(m.group(1)), int(m.group(2)), int(m.group(3)),
                 tzinfo=CST,
-            )
+            ), "date"
         except ValueError:
             pass
 
-    # 4) "YYYY年M月D日"
-    m = re.match(r"^(\d{4})年(\d{1,2})月(\d{1,2})日", s)
+    # Chinese calendar dates may include an explicit clock. Match the whole
+    # observation: an invalid clock is not evidence of a valid midnight.
+    m = re.fullmatch(
+        r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日"
+        r"(?:\s*(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?)?", s,
+    )
     if m:
+        year, month, day, hour, minute, second = m.groups()
         try:
             return datetime(
-                int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=CST
-            )
+                int(year) if year is not None else (reference_year or datetime.now(CST).year),
+                int(month), int(day), int(hour or 0), int(minute or 0),
+                int(second or 0), tzinfo=CST,
+            ), "datetime" if hour is not None else "date"
         except ValueError:
             pass
 
-    # 5) "M月D日"（批量归一化时锚定同批最新作品的年份）
-    m = re.match(r"^(\d{1,2})月(\d{1,2})日", s)
-    if m:
-        try:
-            ref_year = reference_year or datetime.now(CST).year
-            return datetime(
-                ref_year, int(m.group(1)), int(m.group(2)), tzinfo=CST
-            )
-        except ValueError:
-            pass
-
-    return None
+    return None, "unknown"
 
 
 # ---------------------------------------------------------------------------
@@ -321,6 +342,22 @@ def join_hashtags(raw: Any) -> str:
 # ---------------------------------------------------------------------------
 # 单条 Post 归一化（纯函数）
 # ---------------------------------------------------------------------------
+def _validate_finite_duration(duration: Any) -> float | int | None:
+    """Return finite non-negative duration value or None if invalid/missing."""
+    if duration is None or duration == "":
+        return None
+    try:
+        valid = (
+            isinstance(duration, (int, float))
+            and not isinstance(duration, bool)
+            and duration >= 0
+            and math.isfinite(duration)
+        )
+    except OverflowError:
+        valid = False
+    return duration if valid else None
+
+
 def _normalize_post_record(
     raw: dict, *, published_reference_year: int | None = None
 ) -> tuple[dict, list[dict], list[dict]]:
@@ -365,7 +402,9 @@ def _normalize_post_record(
     post_id = raw.get("post_id")
 
     raw_published = raw.get("published_at")
-    published = parse_time(raw_published, reference_year=published_reference_year)
+    published, inferred_precision = _parse_time_with_precision(
+        raw_published, reference_year=published_reference_year,
+    )
     # 字段出现但无法解析 → 记录结构化错误（缺失/空值不算失败）。
     if raw_published is not None and str(raw_published).strip() != "" and published is None:
         log_parse_error("published_at", raw_published)
@@ -392,22 +431,30 @@ def _normalize_post_record(
         raw_val = get_metric_value(raw, field)
         value, derived_status = parse_metric(raw_val)
         metric_values[field] = value
-        field_visibility.setdefault(field, derived_status)
+        if derived_status == "partial" and field_visibility.get(field) == "visible":
+            field_visibility[field] = "partial"
+        else:
+            field_visibility.setdefault(field, derived_status)
         # 字段出现但无法解析出数值 → 记录结构化错误（缺失/空值不算失败）。
         if derived_status == "partial":
             log_parse_error(field, raw_val)
+
+    raw_duration = raw.get("duration_seconds")
+    duration = _validate_finite_duration(raw_duration)
+    if raw_duration is not None and raw_duration != "" and duration is None:
+        log_parse_error("duration_seconds", raw_duration)
+        if field_visibility.get("duration_seconds") in (None, "visible"):
+            field_visibility["duration_seconds"] = "partial"
 
     platform_metrics = raw.get("platform_metrics")
     if isinstance(platform_metrics, dict):
         platform_metrics = copy.deepcopy(platform_metrics)
     else:
         platform_metrics = {}
-    precision = platform_metrics.get("published_at_precision")
-    if precision not in ("datetime", "date", "unknown"):
-        if isinstance(raw_published, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_published.strip()):
-            precision = "date"
-        else:
-            precision = "datetime" if published is not None else "unknown"
+    # A restored normalized CSV can carry the original precision as a column.
+    precision = platform_metrics.get("published_at_precision", raw.get("published_at_precision"))
+    if published is None or precision not in ("datetime", "date", "unknown"):
+        precision = inferred_precision
 
     def optional_bool(key: str, default: bool) -> bool:
         value = platform_metrics.get(key)
@@ -435,10 +482,7 @@ def _normalize_post_record(
         "content_type": normalize_content_type(raw.get("content_type")),
         "title": raw.get("title"),
         "text": raw.get("text"),
-        "duration_seconds": raw.get("duration_seconds")
-        if isinstance(raw.get("duration_seconds"), (int, float))
-        and not isinstance(raw.get("duration_seconds"), bool)
-        else None,
+        "duration_seconds": duration,
         "hashtags": normalize_hashtags(raw.get("hashtags")),
         "is_pinned": to_bool_flag(raw.get("is_pinned")),
         "is_repost": to_bool_flag(raw.get("is_repost")),

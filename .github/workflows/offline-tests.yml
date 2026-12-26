@@ -4,10 +4,14 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main, 'chore/refactor-redundancy-*']
+    branches: [main, 'chore/refactor-redundancy-*', 'refactor/*']
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   pytest:
@@ -27,6 +31,8 @@ jobs:
       - run: uv sync --locked --python "${{ matrix.python }}"
       # Tests use local fixtures and mocked transports, not live collection.
       - run: uv run --locked python -m pytest tests/ -q -rs
+      - name: Lint with ruff
+        run: uvx ruff==0.9.10 check skill tools tests
 
   runtime-python39:
     # setup-python provides Python 3.9 for Ubuntu 24.04, not Ubuntu 26.04.

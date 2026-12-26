@@ -6,6 +6,8 @@ import importlib
 import hashlib
 import json
 import os
+import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -1643,6 +1645,214 @@ def test_explicit_date_window_is_labeled_even_when_collection_is_incomplete():
     assert cadence["cadence_inference_allowed"] is False
 
 
+def _publication_precision_analysis(samples, **window):
+    raw = []
+    for post_id, timestamp, precision in samples:
+        post = _sample_post(post_id)
+        post["published_at"] = timestamp
+        post["platform_metrics"] = {"published_at_precision": precision}
+        raw.append(post)
+    profile = _sample_profile()
+    original = "".join(json.dumps(post) + "\n" for post in raw)
+    normalized = normalize.normalize_in_memory(profile, original)
+    result = analyze.analyze_in_memory(
+        profile,
+        normalized.rows,
+        {"task_id": "publication-precision-cadence", "platform": "douyin", **window},
+    )
+    return normalized, result.analysis
+
+
+def test_nonempty_unknown_publication_does_not_create_reporting_days_or_weekends():
+    from analysis._report_sections import build_publish_cadence
+
+    confirmed = "2026-12-31T22:00:00+08:00"
+    old_guess = "2025-12-28T00:00:00+08:00"
+    recent_guess = "2027-01-24T07:15:00+08:00"
+    normalized, report = _publication_precision_analysis([
+        ("1", confirmed, "datetime"),
+        ("2", "2027-01-02", "date"),
+        ("3", old_guess, "unknown"),
+        ("4", recent_guess, "unknown"),
+    ])
+    cadence = report["publish_cadence"]
+    assert cadence["total_posts"] == 4
+    assert cadence["coverage_days"] == 2
+    assert cadence["coverage_weeks"] == 1
+    assert cadence["weekly_avg"] == 2.0
+    assert cadence["monthly_distribution"] == {"2026-12": 1, "2027-01": 1}
+    assert {day: count for day, count in cadence["weekday_distribution"].items() if count} == {
+        "3": 1, "5": 1,
+    }
+    assert cadence["weekday_weekend"]["weekend_count"] == 1
+    assert cadence["hour_distribution"]["22"] == 1
+    assert sum(cadence["hour_distribution"].values()) == 1
+    assert cadence["median_interval_hours"] is None
+    assert cadence["time_precision"] == {"datetime": 1, "date_only": 1, "unknown": 2}
+    span = report["sample_boundary"]["time_range"]
+    assert span["content_earliest"] == confirmed
+    assert span["content_latest"] == "2027-01-02"
+
+    # They are still real works when no time window is requested.
+    persisted = {post["post_id"]: post for post in report["posts"]}
+    assert set(persisted) == {"1", "2", "3", "4"}
+    assert report["metric_summary"]["views"]["count"] == 4
+    for idx, timestamp in (("3", old_guess), ("4", recent_guess)):
+        stored = next(row for row in normalized.rows if row["post_id"] == idx)
+        assert stored["published_at"] == persisted[idx]["published_at"] == timestamp
+        assert stored["published_at_precision"] == persisted[idx]["published_at_precision"] == "unknown"
+        assert timestamp in normalized.csv_text
+
+    markdown, html = build_publish_cadence(report)
+    assert "| 样本活跃发布日数 | 2 |" in markdown
+    assert "| 样本覆盖周数 | 1 |" in markdown
+    assert "| 样本窗口折算周均 | 2.00 |" in markdown
+    assert "样本覆盖周数" in html
+
+
+@pytest.mark.parametrize("lower, upper", [
+    ("2027-01-02T00:00:00+08:00", None),
+    (None, "2027-01-02T00:00:00+08:00"),
+    ("2027-01-02T00:00:00+08:00", "2027-01-02T00:00:00+08:00"),
+])
+def test_explicit_report_window_keeps_inclusive_known_boundary_only(lower, upper):
+    midnight = "2027-01-02T00:00:00+08:00"
+    _, report = _publication_precision_analysis([
+        ("1", midnight, "datetime"),
+        ("2", "2027-01-02", "date"),
+        ("3", midnight, "unknown"),
+    ], date_from=lower, date_to=upper)
+
+    assert {post["post_id"] for post in report["posts"]} == {"1", "2"}
+    boundary = report["sample_boundary"]
+    assert boundary["collected"] == 3 and boundary["valid"] == 2
+    assert report["publish_cadence"]["hour_distribution"]["0"] == 1
+
+
+def test_report_with_only_unknown_publication_times_has_no_known_date_range():
+    _, report = _publication_precision_analysis([("1", "2027-01-24T00:00:00+08:00", "unknown")])
+    cadence = report["publish_cadence"]
+    assert cadence["total_posts"] == cadence["time_precision"]["unknown"] == 1
+    assert cadence["coverage_days"] == cadence["coverage_weeks"] == 0
+    assert cadence["weekly_avg"] is None
+    assert cadence["monthly_distribution"] == {}
+    assert "无可确认" in cadence["note"]
+    assert report["sample_boundary"]["time_range"]["content_latest"] is None
+    assert report["sample_boundary"]["time_range"]["content_earliest"] is None
+
+
+def test_unknown_compatibility_timestamps_do_not_change_true_hourly_gaps():
+    _, report = _publication_precision_analysis([
+        ("1", "2027-01-01T00:00:00+08:00", "datetime"),
+        ("2", "2027-01-02T12:00:00+08:00", "datetime"),
+        ("3", "2027-01-05T08:00:00+08:00", "unknown"),
+    ])
+    cadence = report["publish_cadence"]
+    assert cadence["median_interval_hours"] == cadence["longest_gap_hours"] == 36.0
+    assert cadence["hour_distribution"]["0"] == cadence["hour_distribution"]["12"] == 1
+    assert sum(cadence["hour_distribution"].values()) == 2
+
+
+def _run_sealed_cadence_cli(collection, output):
+    artifacts_before = {
+        path: path.read_bytes() for path in collection.rglob("*") if path.is_file()
+    }
+    repo = Path(__file__).resolve().parents[1]
+    completed = subprocess.run(
+        [sys.executable, str(repo / "skill/scripts/run_pipeline.py"),
+         "--input", str(collection), "--output", str(output)],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert (output / ".complete").is_file()
+    assert {
+        path: path.read_bytes() for path in collection.rglob("*") if path.is_file()
+    } == artifacts_before
+    return json.loads((output / "analysis.json").read_text(encoding="utf-8"))["publish_cadence"]
+
+
+@pytest.mark.parametrize("second_month,expected", [(1, None), (2, 1.0102)])
+def test_pipeline_seasonal_intensity_uses_sample_standard_deviation(
+    tmp_path, second_month, expected,
+):
+    posts = [_sample_post(str(index)) for index in range(1, 8)]
+    for post in posts[1:]:
+        post["published_at"] = f"2026-{second_month:02d}-02T08:00:00+08:00"
+    collection, _ = _collection(
+        tmp_path, posts=posts,
+        task_overrides={
+            "requested_limit": 10_000,
+            "stop_reason": None,
+            "collection_coverage": _public_terminal_coverage(observed_post_count=7),
+        },
+    )
+    cadence = _run_sealed_cadence_cli(collection, tmp_path / "analysis")
+    assert cadence["cadence_inference_allowed"] is True
+    assert cadence["seasonal_intensity"] == expected
+    if expected is None:
+        assert cadence["monthly_distribution"] == {"2026-01": 7}
+    else:
+        assert cadence["monthly_distribution"] == {"2026-01": 1, "2026-02": 6}
+        assert "高度集中" in cadence["seasonal_note"]
+
+
+@pytest.mark.parametrize("first,second,expected_weeks,expected_gap", [
+    ("2026-12-25T23:59:00+08:00", "2027-01-02T00:01:00+08:00", 2, 168.03),
+    ("2026-12-25T23:59:00+08:00", "2027-01-01T00:01:00+08:00", 1, 144.03),
+    ("2026-12-25T23:59:00+08:00", "2027-01-09T00:01:00+08:00", 3, 336.03),
+    ("2026-12-25", "2027-01-02", 2, None),
+    ("2026-12-25T23:59:00+08:00", "2026-12-25T01:01:00+08:00", 1, 22.97),
+    ("2026-12-24T23:50:00-05:00", "2027-01-01T00:10:00+09:00", 2, 154.33),
+], ids=["eight-dates", "seven-dates", "fifteen-dates", "date-only", "same-day", "offsets"])
+def test_pipeline_cadence_coverage_uses_local_calendar_dates(
+    tmp_path, first, second, expected_weeks, expected_gap,
+):
+    posts = [_sample_post("1"), _sample_post("2")]
+    for post, stamp in zip(posts, (first, second)):
+        post["published_at"] = stamp
+    collection, _ = _collection(tmp_path, posts=posts, task_overrides={"requested_limit": 2})
+    output = tmp_path / "analysis"
+    cadence = _run_sealed_cadence_cli(collection, output)
+    assert cadence["scope"] == "latest_n_sample"
+    assert cadence["coverage_days"] == len({first[:10], second[:10]})
+    assert cadence["median_interval_hours"] == cadence["longest_gap_hours"] == expected_gap
+    assert cadence["coverage_weeks"] == expected_weeks
+    assert cadence["weekly_avg"] == round(2 / expected_weeks, 4)
+    markdown = (output / "account-analysis-report.md").read_text(encoding="utf-8")
+    assert f"| 样本覆盖周数 | {expected_weeks} |" in markdown
+    assert f"| 样本窗口折算周均 | {2 / expected_weeks:.2f} |" in markdown
+
+
+def test_native_publication_cadence_keeps_same_place_for_equivalent_serializations(tmp_path):
+    from collectors.weibo import _build_post_raw
+
+    local = ("2026-12-25T23:59:00+08:00", "2027-01-02T00:01:00+08:00")
+    utc = ("2026-12-25T15:59:00Z", "2027-01-01T16:01:00Z")
+    profile = {
+        **_sample_profile(), "platform": "weibo", "account_id": "123456",
+        "profile_url": "https://weibo.com/u/123456",
+    }
+    cadence = []
+    for label, timestamps in (("local", local), ("utc", utc)):
+        posts = [
+            _build_post_raw({"id": post_id, "text": "作品", "created_at": stamp}, "123456")
+            for post_id, stamp in zip(("5123400000000001", "5123400000000002"), timestamps)
+        ]
+        # The actual native adapter, not offset spelling alone, proves +08:00.
+        assert tuple(post["published_at"] for post in posts) == local
+        collection, _ = _collection(
+            tmp_path, name=f"collection-{label}", posts=posts,
+            task_overrides={"platform": "weibo", "requested_limit": 2},
+            extra_artifacts={"source/profile.json": json.dumps(profile).encode("utf-8")},
+        )
+        cadence.append(_run_sealed_cadence_cli(collection, tmp_path / f"analysis-{label}"))
+    assert cadence[0] == cadence[1]
+    assert (cadence[0]["coverage_days"], cadence[0]["coverage_weeks"]) == (2, 2)
+    assert cadence[0]["weekly_avg"] == 1.0
+    assert {h: n for h, n in cadence[0]["hour_distribution"].items() if n} == {"0": 1, "23": 1}
+    assert cadence[0]["longest_gap_hours"] == 168.03
+
+
 def test_monthly_distribution_sort_key_orders_year_and_month_numerically():
     cadence = analyze.compute_cadence(
         [
@@ -3028,3 +3238,93 @@ def test_delivery_summary_accepts_normalized_duplicate_counts(tmp_path):
     assert result.task_status == "PARTIAL"
     assert "NORMALIZATION_PARTIAL" in task["partial_reasons"]
     assert report["sample"]["collected"] == report["sample"]["valid"] == 1
+
+
+@pytest.mark.parametrize("months,exhaustive", [(1, True), (2, True), (3, True), (2, False)])
+def test_pipeline_report_flags_low_month_seasonality_confidence(tmp_path, months, exhaustive):
+    posts = [_sample_post(str(i)) for i in range(1, months + 1)]
+    for i, post in enumerate(posts, 1):
+        post["published_at"] = f"2026-{i:02d}-01T08:00:00+08:00"
+    task = {}
+    if exhaustive:
+        task = {
+            "requested_limit": 10_000,
+            "collection_coverage": _public_terminal_coverage(observed_post_count=months),
+        }
+    collection, _ = _collection(tmp_path, posts=posts, task_overrides=task)
+    output = tmp_path / "analysis"
+    cadence = _run_sealed_cadence_cli(collection, output)
+    assert cadence["seasonal_intensity"] == (0.0 if months > 1 else None)
+    assert cadence["cadence_inference_allowed"] is exhaustive
+    markdown = (output / "account-analysis-report.md").read_text(encoding="utf-8")
+    html = (output / "dashboard.html").read_text(encoding="utf-8")
+    for report in (markdown, html):
+        assert ("样本覆盖不足 3 个月，季节性结论置信度有限。" in report) is (months == 2 and exhaustive)
+        assert ("季节性强度" in report) is (months > 1 and exhaustive)
+
+
+def test_pipeline_keeps_invalid_video_duration_out_of_normalized_evidence(tmp_path):
+    import csv
+
+    durations = {
+        "negative-fraction": -0.25,
+        "negative-int": -5,
+        "overflow": 10**310,
+        "boolean": True,
+        "string": "30",
+        "missing": None,
+        "zero": 0,
+        "valid": 29.75,
+    }
+    posts = [
+        {**_sample_post(post_id), "duration_seconds": duration,
+         "field_visibility": {"duration_seconds": "visible"}}
+        for post_id, duration in durations.items()
+    ]
+    collection, _ = _collection(tmp_path, posts=posts)
+    output = tmp_path / "analysis"
+    _run_sealed_cadence_cli(collection, output)
+    with (output / "normalized-posts.csv").open(encoding="utf-8", newline="") as handle:
+        rows = {row["post_id"]: row for row in csv.DictReader(handle)}
+
+    assert {post_id: row["duration_seconds"] for post_id, row in rows.items()} == {
+        "negative-fraction": "", "negative-int": "", "boolean": "", "string": "",
+        "overflow": "", "missing": "", "zero": "0", "valid": "30",
+    }
+    for post_id in ("negative-fraction", "negative-int", "overflow", "boolean", "string"):
+        assert json.loads(rows[post_id]["field_visibility"])["duration_seconds"] == "partial"
+    for post_id in ("zero", "valid"):
+        assert json.loads(rows[post_id]["field_visibility"])["duration_seconds"] == "visible"
+
+
+def test_pipeline_timestamp_types_do_not_create_false_epoch_posts(tmp_path):
+    import csv
+
+    timestamps = {"true": True, "false": False, "epoch": 0, "fraction": 0.75}
+    posts = [
+        {
+            **_sample_post(post_id),
+            "published_at": timestamp,
+            "collected_at": timestamp,
+            "platform_metrics": {"published_at_precision": "datetime"},
+        }
+        for post_id, timestamp in timestamps.items()
+    ]
+    collection, _ = _collection(tmp_path, posts=posts)
+    output = tmp_path / "analysis"
+    cadence = _run_sealed_cadence_cli(collection, output)
+    with (output / "normalized-posts.csv").open(encoding="utf-8", newline="") as handle:
+        rows = {row["post_id"]: row for row in csv.DictReader(handle)}
+    for post_id in ("true", "false"):
+        assert rows[post_id]["published_at"] == rows[post_id]["collected_at"] == ""
+        assert rows[post_id]["published_at_precision"] == "unknown"
+    assert rows["epoch"]["published_at"] == rows["epoch"]["collected_at"] == (
+        "1970-01-01T08:00:00+08:00"
+    )
+    assert rows["fraction"]["published_at"] == rows["fraction"]["collected_at"] == (
+        "1970-01-01T08:00:00.750000+08:00"
+    )
+    assert sum(cadence["hour_distribution"].values()) == 2
+    coverage = json.loads((output / "normalized-coverage.json").read_text(encoding="utf-8"))
+    assert sum(error["field"] == "published_at" for error in coverage["errors"]) == 2
+    assert sum(error["field"] == "collected_at" for error in coverage["errors"]) == 2

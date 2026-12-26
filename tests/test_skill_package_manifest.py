@@ -153,6 +153,7 @@ def test_packaged_archive_excludes_repo_only_paths(tmp_path) -> None:
         "skill/scripts/collect.py",
         "skill/scripts/_collect_cli.py",
         "skill/scripts/_collect_session.py",
+        "skill/scripts/_collect_recovery.py",
         "skill/scripts/_collect_finalize.py",
         "skill/scripts/run_pipeline.py",
         "skill/scripts/analysis/__init__.py",
@@ -164,6 +165,7 @@ def test_packaged_archive_excludes_repo_only_paths(tmp_path) -> None:
         "skill/scripts/analysis/_report_html.py",
         "skill/scripts/analysis/_report_patterns.py",
         "skill/scripts/analysis/_report_sections.py",
+        "skill/scripts/analysis/_report_performance.py",
         "skill/scripts/collectors/__init__.py",
         "skill/scripts/collectors/_douyin_browser_transport.py",
         "skill/scripts/collectors/_douyin_cdp_client.py",
@@ -232,3 +234,31 @@ def test_incomplete_installation_rejects_missing_metadata(tmp_path, monkeypatch)
                 reader()
         finally:
             reader.cache_clear()
+
+
+def test_package_skill_exdev_fallback_cleans_partial_output(tmp_path, monkeypatch) -> None:
+    import errno
+    import os
+    import shutil
+    import pytest
+    from tools.package_skill import package_skill
+
+    root = tmp_path / "source"
+    root.mkdir()
+    (root / "SKILL.md").write_text("# Fixture", encoding="utf-8")
+    (root / "VERSION").write_text("0.1.0", encoding="utf-8")
+    output = tmp_path / "out.skill"
+
+    def raise_exdev(src, dst):
+        raise OSError(errno.EXDEV, "cross-device link")
+
+    def failing_copyfile(src, dst):
+        Path(dst).write_bytes(b"partial")
+        raise OSError(errno.EIO, "short write")
+
+    monkeypatch.setattr(os, "link", raise_exdev)
+    monkeypatch.setattr(shutil, "copyfile", failing_copyfile)
+
+    with pytest.raises(OSError):
+        package_skill(root, output)
+    assert not output.exists()

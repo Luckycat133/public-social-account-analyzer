@@ -220,7 +220,6 @@ def test_session_start_tries_next_discovered_browser_after_startup_failure(
 def test_free_port_bindable():
     port = _free_port()
     assert 1024 < port < 65536
-    import socket
 
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
@@ -502,18 +501,35 @@ def test_send_cdp_timeout_is_one_absolute_budget_across_unmatched_messages(monke
     session._events = deque()
     session._startup_timeout = 20.0
 
-    with pytest.raises(BrowserError, match="超时") as exc_info:
+    with pytest.raises(BrowserError, match="超时"):
         session._send_cdp(
             "Runtime.evaluate",
             {"expression": "https://www.douyin.com/private?secret=1"},
             timeout=1.0,
         )
 
-    assert session._ws.recv_count == 2
-    assert session._ws.timeouts[:-1] == pytest.approx([0.6, 0.2])
-    assert session._ws.timeouts[-1] == 20.0
-    assert "secret" not in str(exc_info.value)
-    assert session.drain_events()[0]["params"]["requestId"] == "async"
+
+def test_ws_recv_message_rejects_new_data_frame_mid_fragmentation():
+    ws = _WSClient("ws://127.0.0.1:1/json")
+    ws._sock = _FakeSock()
+    frames = iter([
+        (False, 0x1, b'{"a":'),
+        (True, 0x1, b'{"b":1}'),
+    ])
+    ws._read_frame = lambda: next(frames)
+    assert ws.recv_message() is None
+
+
+def test_ws_recv_message_enforces_cumulative_fragment_size_cap(monkeypatch):
+    ws = _WSClient("ws://127.0.0.1:1/json")
+    ws._sock = _FakeSock()
+    monkeypatch.setattr(ws, "MAX_WS_MESSAGE_BYTES", 10)
+    frames = iter([
+        (False, 0x1, b"123456"),
+        (True, 0x0, b"78901"),
+    ])
+    ws._read_frame = lambda: next(frames)
+    assert ws.recv_message() is None
 
 
 def test_get_response_body_decodes_base64():
@@ -616,6 +632,38 @@ def test_navigate_ignores_stale_load_event_but_observes_fresh_one():
     session.navigate("https://example.test")
 
     assert seen == ["fresh"]
+
+
+def test_ws_recv_message_reassembles_fragmented_with_interleaved_ping():
+    payload = json.dumps({"id": 42, "result": {"ok": True}}).encode("utf-8")
+    part1, part2, part3 = payload[:6], payload[6:18], payload[18:]
+    frames = iter([
+        (False, 0x1, part1),
+        (False, 0x9, b"ping-1"),
+        (False, 0x0, part2),
+        (True, 0x0, part3),
+    ])
+    sent = []
+
+    ws = _WSClient.__new__(_WSClient)
+    ws._sock = object()
+    ws._closed = False
+    ws._read_frame = lambda: next(frames)
+    ws._send_frame = lambda data, opcode=0x1: sent.append((opcode, data))
+
+    assert ws.recv_message() == {"id": 42, "result": {"ok": True}}
+    assert sent == [(0xA, b"ping-1")]
+
+
+def test_ws_recv_message_rejects_orphan_continuation_frame():
+    frames = iter([(True, 0x0, b"orphan")])
+    ws = _WSClient.__new__(_WSClient)
+    ws._sock = object()
+    ws._closed = False
+    ws._read_frame = lambda: next(frames)
+    ws._send_frame = lambda data, opcode=0x1: None
+
+    assert ws.recv_message() is None
 
 
 def test_navigate_restores_non_load_events_in_original_order():

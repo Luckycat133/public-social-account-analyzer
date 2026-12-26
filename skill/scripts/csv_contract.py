@@ -123,7 +123,7 @@ def _coerce_hashtag_sequence(value: Any) -> list[str] | None:
     for item in value:
         if item is None:
             continue
-        if isinstance(item, bool) or isinstance(item, (str, int)):
+        if isinstance(item, (bool, str, int)):
             result.append(str(item))
         elif isinstance(item, float) and math.isfinite(item):
             result.append(str(item))

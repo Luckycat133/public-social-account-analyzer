@@ -70,12 +70,16 @@ def _video_list_request_url(cursor: int, count: int) -> str:
     return f"{_VIDEO_LIST_URL}?{query}"
 
 
+MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
 def _urllib_transport(
     *,
     method: str,
     url: str,
     headers: dict[str, str],
     data: bytes | None = None,
+    max_bytes: int = MAX_HTTP_RESPONSE_BYTES,
 ) -> bytes:
     class RejectRedirects(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -89,7 +93,10 @@ def _urllib_transport(
     )
     opener = urllib.request.build_opener(RejectRedirects())
     with opener.open(request, timeout=20) as response:
-        return response.read()
+        raw = response.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(f"HTTP response exceeded maximum size of {max_bytes} bytes")
+        return raw
 
 
 def _safe_int(value: Any) -> int | None:

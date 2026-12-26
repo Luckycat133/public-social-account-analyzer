@@ -1196,3 +1196,40 @@ def test_profile_freshness_baseline_happy_path():
     )
     assert baseline.tzinfo is not None
     assert baseline == datetime.fromisoformat("2026-07-01T12:00:00+08:00")
+
+
+def test_canonical_url_normalizes_and_rejects_malformed_snapshots():
+    assert importer._canonical_url("https://www.douyin.com/user/abc/", "profile_url") == (
+        "https://www.douyin.com/user/abc"
+    )
+    for bad_url in (
+        "http://www.douyin.com/user/abc",
+        "https://www.douyin.com/user/abc?foo=1",
+        "https://www.douyin.com:8443/user/abc",
+        "https://evil.com/user/abc",
+    ):
+        with pytest.raises(importer.EvidenceError):
+            importer._canonical_url(bad_url, "profile_url")
+
+    bad_evidence = _jingxuan_evidence()
+    bad_evidence["schema_version"] = 2
+    with pytest.raises(importer.EvidenceError, match="schema_version"):
+        importer.validate_evidence(bad_evidence)
+
+
+def test_stratified_split_is_deterministic_and_disjoint():
+    rows = [
+        {"id": f"r-{i:02d}", "category": "a" if i % 2 == 0 else "b"}
+        for i in range(10)
+    ]
+    val_a, test_a, detail_a = importer if False else __import__("split_dataset").stratified_split(
+        rows, "category", 0.3, 42
+    )
+    val_b, test_b, detail_b = __import__("split_dataset").stratified_split(
+        rows, "category", 0.3, 42
+    )
+    assert val_a == val_b and test_a == test_b and detail_a == detail_b
+    ids_val = {r["id"] for r in val_a}
+    ids_test = {r["id"] for r in test_a}
+    assert not (ids_val & ids_test)
+    assert ids_val | ids_test == {r["id"] for r in rows}

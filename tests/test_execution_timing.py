@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 import execution_timing
 from execution_timing import ExecutionTimer
 
@@ -106,3 +108,26 @@ def test_phase_milliseconds_sum_to_total_with_fractional_remainder(monkeypatch):
     assert snapshot["duration_ms"] == 3
     assert snapshot["phase_durations_ms"] == {"collect": 2, "persist": 1}
     assert sum(snapshot["phase_durations_ms"].values()) == snapshot["duration_ms"]
+
+
+def test_largest_remainder_prefers_fractional_work_over_alphabetical_zero_phase(monkeypatch):
+    _monotonic_sequence(
+        monkeypatch,
+        0,
+        0, 0,
+        0, 1_900_000,
+        2_000_000,
+    )
+    timer = ExecutionTimer()
+    with timer.phase("a-zero"):
+        pass
+    with timer.phase("z-work"):
+        pass
+    snapshot = timer.snapshot()
+    assert snapshot["duration_ms"] == 2
+    assert snapshot["phase_durations_ms"] == {"a-zero": 0, "z-work": 2}
+
+    for invalid_name in ("", "   ", None):
+        with pytest.raises(ValueError, match="phase name"):
+            with timer.phase(invalid_name):  # type: ignore[arg-type]
+                pass

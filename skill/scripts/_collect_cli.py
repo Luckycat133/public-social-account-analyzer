@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 from collectors._constants import PUBLIC_LIMIT_DEFAULT
 from collectors._douyin_detail_contract import P0_DETAIL_FIELDS
+from collectors._utils import post_in_requested_window
 from collectors.base import BaseCollector
 from immutable_workspace import (
     COLLECTION_ARTIFACTS as _PUBLIC_ARTIFACTS,
@@ -185,19 +186,7 @@ def _filter_by_date(
     """Intersect known publication dates with an explicit requested range."""
     if not date_from and not date_to:
         return posts
-    lo = _publication_datetime(date_from)
-    hi = _publication_datetime(date_to)
-    out: list[dict] = []
-    for p in posts:
-        pa = _publication_datetime(p.get("published_at"))
-        if pa is None:
-            continue
-        if lo is not None and pa < lo:
-            continue
-        if hi is not None and pa > hi:
-            continue
-        out.append(p)
-    return out
+    return [p for p in posts if post_in_requested_window(p, (date_from, date_to))]
 
 
 

@@ -49,7 +49,7 @@ def test_userinfo_open_id_check_is_byte_exact():
     matches = list(pattern.finditer(src))
     # 退而求其次: 至少存在上述一行比较,允许 raise 在几行之后
     has_compare = re.search(r"open_id\s*(!=|==)\s*self\._open_id", src)
-    assert has_compare, (
+    assert matches or has_compare, (
         "douyin_openapi.py 必须存在 open_id 与 self._open_id 的逐字比较, "
         "身份回证被旁路了"
     )

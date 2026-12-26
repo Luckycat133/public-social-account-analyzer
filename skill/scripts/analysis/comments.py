@@ -145,6 +145,12 @@ def _eligible_comment_parents(
 _DuplicateCommentJSONKey = DuplicateJSONKeyError
 
 
+def _is_nonnegative_int_or_none(value: Any) -> bool:
+    return value is None or (
+        not isinstance(value, bool) and isinstance(value, int) and value >= 0
+    )
+
+
 def _strict_comment_json(line: str, source_line: int) -> Dict[str, Any]:
     try:
         value = strict_json_loads(line)
@@ -238,11 +244,7 @@ def _parse_comments_payload(
                     f"comments JSONL line {source_line} has invalid {field}"
                 )
         likes = record["likes"]
-        if likes is not None and (
-            isinstance(likes, bool)
-            or not isinstance(likes, int)
-            or likes < 0
-        ):
+        if not _is_nonnegative_int_or_none(likes):
             raise ValueError(
                 f"comments JSONL line {source_line} has invalid likes"
             )

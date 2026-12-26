@@ -25,12 +25,11 @@ from ._constants import (
 from ._cookie_http import fetch_platform_text
 from ._utils import (
     extract_hashtags,
-    in_date_range,
+    post_in_requested_window,
     now_iso,
     optional_public_bool as _optional_bool,
     parse_int,
     ts_to_iso,
-    visibility_map,
 )
 from .base import BaseCollector, StopReasonRuntimeError
 from .url_policy import canonical_item_url, canonical_profile_url
@@ -416,6 +415,31 @@ def _published_precision(value: Any, parsed: str | None) -> str:
     return "unknown"
 
 
+_DISPLAY_COUNT = re.compile(r"([0-9]{1,3}(?:[,，][0-9]{3})+|[0-9]+)(?:\.([0-9]+))?([万亿]?)")
+
+
+def _display_count(value: Any) -> tuple[int | None, str]:
+    """Preserve the distinction between an exact public count, a bound and no display."""
+    if value is None or isinstance(value, bool) or (isinstance(value, str) and not value.strip()):
+        return None, "hidden"
+    if isinstance(value, int):
+        return (value, "visible") if value >= 0 else (None, "partial")
+    if isinstance(value, float):
+        return (int(value), "visible") if value >= 0 and value.is_integer() else (None, "partial")
+    match = _DISPLAY_COUNT.fullmatch(value.strip()) if isinstance(value, str) else None
+    if not match:
+        return None, "partial"
+    whole, fraction, unit = match.groups()
+    scale = {"": 0, "万": 4, "亿": 8}[unit]
+    digits = (fraction or "").rstrip("0")
+    if len(digits) > scale:
+        return None, "partial"
+    try:
+        return int(whole.replace(",", "").replace("，", "") + digits.ljust(scale, "0")), "visible"
+    except ValueError:
+        return None, "partial"
+
+
 def _raw_note(note: dict[str, Any]) -> dict[str, Any] | None:
     note_id = _note_id(note)
     if note_id is None:
@@ -441,6 +465,11 @@ def _raw_note(note: dict[str, Any]) -> dict[str, Any] | None:
     raw_time = note.get("time", note.get("publishTime"))
     published_at = _published_at(raw_time)
     precision = _published_precision(raw_time, published_at)
+    counts = {field: _display_count(value) for field, value in {
+        "views": note.get("viewCount"), "likes": note.get("likedCount", note.get("likeCount")),
+        "comments": note.get("commentCount"), "favorites": note.get("collectedCount", note.get("collectCount")),
+        "shares": note.get("shareCount"),
+    }.items()}
     raw = {
         "platform": PLATFORM,
         "post_id": note_id,
@@ -454,11 +483,8 @@ def _raw_note(note: dict[str, Any]) -> dict[str, Any] | None:
         "is_pinned": _optional_bool(note.get("isTop")),
         "is_repost": _optional_bool(note.get("isRepost")),
         "is_promoted": _optional_bool(note.get("isPromoted")),
-        "views": parse_int(note.get("viewCount")),
-        "likes": parse_int(note.get("likedCount", note.get("likeCount"))),
-        "comments": parse_int(note.get("commentCount")),
-        "favorites": parse_int(note.get("collectedCount", note.get("collectCount"))),
-        "shares": parse_int(note.get("shareCount")),
+        **{field: value for field, (value, _) in counts.items()},
+        "field_visibility": {field: visibility for field, (_, visibility) in counts.items()},
         "coins": None,
         "danmaku": None,
         "collection_status": "PARTIAL" if local_record_key else "SUCCESS",
@@ -478,9 +504,6 @@ def _raw_note(note: dict[str, Any]) -> dict[str, Any] | None:
             else {"note_type": note_type, "published_at_precision": precision}
         ),
     }
-    raw["field_visibility"] = visibility_map(
-        raw, ("views", "likes", "comments", "favorites", "shares")
-    )
     return raw
 
 
@@ -537,6 +560,8 @@ class XiaohongshuCollector(BaseCollector):
         user = self._page_state(canonical).get("user")
         if not isinstance(user, dict):
             raise XiaohongshuError(ACCOUNT_UNAVAILABLE, "小红书公开页面未提供账号资料")
+        followers, followers_visibility = _display_count(user.get("fans", user.get("followerCount")))
+        post_count, count_visibility = _display_count(user.get("noteCount", user.get("notesCount")))
         raw = {
             "platform": PLATFORM,
             "account_id": canonical.rsplit("/", 1)[-1],
@@ -544,17 +569,17 @@ class XiaohongshuCollector(BaseCollector):
             "profile_url": canonical,
             "bio": user.get("desc", user.get("description")),
             "verified": _optional_bool(user.get("verified")),
-            "followers": parse_int(user.get("fans", user.get("followerCount"))),
-            "post_count": parse_int(user.get("noteCount", user.get("notesCount"))),
+            "followers": followers,
+            "post_count": post_count,
+            "field_visibility": {"followers": followers_visibility, "post_count": count_visibility},
             "platform_metrics": {
-                "following": parse_int(user.get("follows", user.get("followingCount"))),
+                "following": _display_count(user.get("follows", user.get("followingCount")))[0],
                 "red_id": user.get("redId"),
-                "likes_and_favorites": parse_int(user.get("likesAndFavorites")),
+                "likes_and_favorites": _display_count(user.get("likesAndFavorites"))[0],
                 "identity_binding": user.get("_identityBinding"),
             },
             "collected_at": now_iso(),
         }
-        raw["field_visibility"] = visibility_map(raw, ("followers", "post_count"))
         return self.normalize_profile(raw)
 
     def collect_post_list(
@@ -570,18 +595,29 @@ class XiaohongshuCollector(BaseCollector):
             raise XiaohongshuError(PARSER_FAILED, "小红书公开页面未提供笔记列表")
         posts: list[dict[str, Any]] = []
         seen: set[str] = set()
+        unresolved_dates: set[str] = set()
         for note in notes:
             if not isinstance(note, dict):
                 continue
             raw = _raw_note(note)
             if raw is None or raw["post_id"] in seen:
                 continue
-            if not in_date_range(raw.get("published_at"), date_range, allow_unknown=True):
+            matches = post_in_requested_window(raw, date_range)
+            if matches is None:
+                unresolved_dates.add(raw["post_id"])
                 continue
+            unresolved_dates.discard(raw["post_id"])
             seen.add(raw["post_id"])
+            if not matches:
+                continue
             posts.append(self.normalize_post(raw))
             if len(posts) >= limit:
                 break
+        if unresolved_dates and len(posts) < limit:
+            error = XiaohongshuError(PARSER_FAILED, "部分作品无法判断是否落在指定日期范围")
+            error.partial_posts = posts
+            error.diagnostic_code = "PUBLICATION_DATE_UNKNOWN"
+            raise error
         if not posts:
             raise XiaohongshuError(NO_PUBLIC_CONTENT, "小红书公开页面没有可核验笔记")
         return posts

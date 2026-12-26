@@ -120,26 +120,28 @@ from analysis._report_patterns import (
     build_sources as build_sources,
     build_strategy as build_strategy,
 )
+from analysis._report_performance import (
+    _main_metric_text as _main_metric_text,
+    _relative_to_main_median as _relative_to_main_median,
+    _render_perf_group as _render_perf_group,
+    _performance_metric_context as _performance_metric_context,
+    _performance_provenance_context as _performance_provenance_context,
+    _append_performance_note as _append_performance_note,
+    _performance_axes_block as _performance_axes_block,
+    _build_performance_section as _build_performance_section,
+    build_high_performance as build_high_performance,
+    build_low_performance as build_low_performance,
+)
 from analysis._report_sections import (
     _BUSINESS_INSIGHT_STATUS_LABELS as _BUSINESS_INSIGHT_STATUS_LABELS,
     _INSIGHT_STATUS_LABELS as _INSIGHT_STATUS_LABELS,
-    _append_performance_note as _append_performance_note,
-    _build_performance_section as _build_performance_section,
     _business_insight_lifecycle_rows as _business_insight_lifecycle_rows,
     _classification_lifecycle_rows as _classification_lifecycle_rows,
     _comment_insight_lifecycle_rows as _comment_insight_lifecycle_rows,
     _insight_lifecycle_rows as _insight_lifecycle_rows,
-    _main_metric_text as _main_metric_text,
-    _performance_axes_block as _performance_axes_block,
-    _performance_metric_context as _performance_metric_context,
-    _performance_provenance_context as _performance_provenance_context,
-    _relative_to_main_median as _relative_to_main_median,
-    _render_perf_group as _render_perf_group,
     build_account_card as build_account_card,
     build_content_structure as build_content_structure,
     build_decision_summary as build_decision_summary,
-    build_high_performance as build_high_performance,
-    build_low_performance as build_low_performance,
     build_metrics_dashboard as build_metrics_dashboard,
     build_publish_cadence as build_publish_cadence,
     build_quality_summary as build_quality_summary,
@@ -300,6 +302,29 @@ def render_in_memory(
         _RENDER_STATE.reset(token)
 
 
+def _check_legacy_report_profile(profile, analysis):
+    """Reject a known cross-account source mix without guessing legacy identities."""
+    if not isinstance(profile, dict) or not isinstance(analysis, dict):
+        return
+    meta = analysis.get("meta")
+    platform = profile.get("platform")
+    if not isinstance(meta, dict) or not isinstance(platform, str) or meta.get("platform") != platform:
+        return
+    names = [
+        canonical_profile_url(platform, entry.get("profile_url"))
+        for entry in (profile, meta)
+    ]
+    if any(name is None for name in names):
+        return
+    if platform == "weibo" and not all(name.startswith("https://weibo.com/u/") for name in names):
+        # A vanity homepage and a numeric UID may identify the same account.
+        return
+    if platform in ("bilibili", "weibo"):
+        names = [name.rsplit("/", 1)[-1].lstrip("0") or "0" for name in names]
+    if names[0] != names[1]:
+        raise RenderError("profile source does not match the account in analysis.json")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="渲染公开社媒账号分析报告的 Markdown 与 HTML。")
@@ -339,6 +364,7 @@ def main(argv=None) -> int:
         analysis = json.loads(
             (input_dir / "analysis.json").read_text(encoding="utf-8")
         )
+        _check_legacy_report_profile(profile, analysis)
         with (input_dir / "normalized-posts.csv").open(
             encoding="utf-8", newline=""
         ) as handle:
@@ -360,6 +386,10 @@ def main(argv=None) -> int:
         output_dir.mkdir(parents=True, exist_ok=True)
         md_path = output_dir / "account-analysis-report.md"
         html_path = output_dir / "dashboard.html"
+        # A known-invalid second target must not overwrite the first report.
+        for target in (md_path, html_path):
+            if target.is_dir():
+                raise IsADirectoryError(f"report target is a directory: {target}")
         md_path.write_text(rendered.markdown, encoding="utf-8")
         html_path.write_text(rendered.html, encoding="utf-8")
     except OSError as exc:

@@ -1,5 +1,6 @@
 """Build the public skill from the explicit distribution roots, offline."""
 import argparse
+import errno
 import os
 from pathlib import Path
 import shutil
@@ -33,12 +34,41 @@ def package_skill(root: Path, output: Path) -> None:
                 member.file_size = path.stat().st_size
                 with path.open("rb") as source, archive.open(member, "w") as target:
                     shutil.copyfileobj(source, target)
-        # Publish only the closed archive, preserving exclusive creation.
-        os.link(candidate, output)
+        # Publish only the closed archive, preserving exclusive creation when possible.
+        try:
+            os.link(candidate, output)
+        except (OSError, NotImplementedError) as exc:
+            if getattr(exc, "errno", None) == errno.EXDEV:
+                try:
+                    shutil.copyfile(candidate, output)
+                except OSError:
+                    try:
+                        output.unlink()
+                    except OSError:
+                        pass
+                    raise
+                os.chmod(output, 0o644)
+            else:
+                raise
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    package_skill(Path(__file__).resolve().parents[1] / "skill", args.output)
+    root = Path(__file__).resolve().parents[1] / "skill"
+    # The project CLI builds an installable distribution, not a generic fixture.
+    required = (
+        "SKILL.md",
+        "VERSION",
+        "scripts/collect.py",
+        "scripts/run_pipeline.py",
+        "scripts/analysis/analyze.py",
+        "scripts/analysis/normalize.py",
+        "scripts/analysis/render_report.py",
+        "assets/report-template.html",
+    )
+    missing = [path for path in required if not (root / path).is_file()]
+    if missing:
+        parser.error("missing required distribution files: " + ", ".join(missing))
+    package_skill(root, args.output)

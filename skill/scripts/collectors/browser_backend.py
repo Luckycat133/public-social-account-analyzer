@@ -292,37 +292,63 @@ class _WSClient:
     def send_text(self, text: str) -> None:
         self._send_frame(text.encode("utf-8"), opcode=0x1)
 
+    MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024
+
     def recv_message(self) -> Optional[dict]:
         """读取一个完整文本消息（处理分片 / ping / pong / close）。返回解析后的 dict 或 None。"""
         assert self._sock is not None
         fragments: list = []
-        frag_op = 0
+        frag_op: Optional[int] = None
+        frag_bytes = 0
         while True:
             fin, opcode, payload = self._read_frame()
             if opcode == 0x8:  # close
                 self._closed = True
                 return None
-            if opcode == 0x9:  # ping -> pong
+            if opcode == 0x9:  # ping -> pong (RFC 6455 §5.4: allowed mid-fragmentation)
                 self._send_frame(payload, opcode=0xA)
                 continue
             if opcode == 0xA:  # pong
                 continue
             if opcode == 0x0:  # 续帧
+                if frag_op is None:
+                    return None
+                if frag_bytes + len(payload) > self.MAX_WS_MESSAGE_BYTES:
+                    return None
                 fragments.append(payload)
+                frag_bytes += len(payload)
                 if fin:
+                    effective_opcode = frag_op
                     data = b"".join(fragments)
+                    fragments.clear()
+                    frag_op = None
+                    frag_bytes = 0
+                    if effective_opcode not in (0x1, 0x2):
+                        return None
+                    try:
+                        return json.loads(data.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        return None
+                continue
+            if opcode in (0x1, 0x2):  # 0x1 文本 / 0x2 二进制
+                if frag_op is not None:
+                    return None
+                if len(payload) > self.MAX_WS_MESSAGE_BYTES:
+                    return None
+                if not fin:
+                    frag_op = opcode
+                    fragments = [payload]
+                    frag_bytes = len(payload)
+                    continue
+                fragments.clear()
+                frag_op = None
+                frag_bytes = 0
+                data = payload
+                try:
                     return json.loads(data.decode("utf-8"))
-                continue
-            # 0x1 文本 / 0x2 二进制
-            if not fin:
-                frag_op = opcode
-                fragments.append(payload)
-                continue
-            data = payload
-            try:
-                return json.loads(data.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                return None
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    return None
+            return None
 
     def close(self) -> None:
         if self._sock is None:

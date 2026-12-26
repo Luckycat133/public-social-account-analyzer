@@ -10,8 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from analysis import analyze
-from analysis import render_report
+from analysis import analyze, normalize, render_report
 
 
 def test_safe_get_preserves_explicit_none_and_defaults_missing_paths():
@@ -107,6 +106,39 @@ def test_build_publish_cadence_includes_hour_distribution():
     # HTML 含内联 SVG 图表
     assert "发布时段分布（24 小时）" in html
     assert "<svg" in html
+
+
+def test_timeline_scatter_excludes_unconfirmed_timestamps_from_both_axes():
+    midnight = {
+        "post_id": "confirmed", "published_at": "2026-12-01T00:00:00Z",
+        "published_at_precision": "datetime", "metrics": {"views": 0},
+    }
+    # Older reports have no precision field, but their timestamps remain usable.
+    legacy = {
+        "post_id": "legacy", "published_at": "2026-12-01T12:00:00Z",
+        "metrics": {"views": 20},
+    }
+    unknown = {
+        "post_id": "unknown", "published_at": "2021-01-01T09:00:00Z",
+        "published_at_precision": "unknown", "metrics": {"views": 9000},
+    }
+    date_only = {
+        "post_id": "date", "published_at": "2027-01-01T00:00:00Z",
+        "published_at_precision": "date", "metrics": {"views": 8000},
+    }
+    expected = render_report.svg_timeline_scatter([midnight, legacy])
+    assert "confirmed: views=0" in expected and "legacy: views=20" in expected
+    report = _sample_analysis()
+    report["posts"] = [unknown, midnight, date_only, legacy]
+    _, html = render_report.build_publish_cadence(report)
+    assert expected in html
+
+
+@pytest.mark.parametrize("precision", ["date", "unknown"])
+def test_timeline_scatter_requires_two_usable_points(precision):
+    post = {"published_at": "2026-12-01T00:00:00Z", "metrics": {"views": 10}}
+    unconfirmed = dict(post, published_at="2026-12-02T00:00:00Z", published_at_precision=precision)
+    assert render_report.svg_timeline_scatter([post, unconfirmed]) == ""
 
 
 def test_active_publication_day_label_does_not_imply_calendar_span():
@@ -1008,6 +1040,75 @@ def test_decision_summary_connects_computed_metrics_to_content_evidence():
         assert "最高触达作品" in rendered
     assert "[作品链接](https://www.douyin.com/video/1001)" in markdown
     assert 'href="https://www.douyin.com/video/1001"' in html
+
+
+@pytest.mark.parametrize("goal", [None, "互动", "曝光"])
+@pytest.mark.parametrize("observed_views", [14, 15])
+def test_decision_summary_reach_links_confirm_the_displayed_peak(goal, observed_views):
+    """Reach and engagement may rank the same public posts in opposite order."""
+    profile = {"platform": "douyin", "account_id": "1234", "account_name": "样本账号"}
+    views = [10_000, 100, *(200 + i * 100 for i in range(2, 15))]
+    posts = [
+        {
+            "platform": "douyin",
+            "post_id": str(1001 + i),
+            "post_url": f"https://www.douyin.com/video/{1001 + i}",
+            "title": "触达峰值作品" if i == 0 else "互动峰值作品" if i == 1 else f"样本 {i}",
+            "content_type": "video",
+            "published_at": "2026-07-15T10:20:00+08:00",
+            "collected_at": "2026-07-16T10:20:00+08:00",
+            "collection_status": "SUCCESS",
+            "views": views[i] if i < observed_views else None,
+            "likes": 50 if i == 0 else 99 if i == 1 else 1,
+            "comments": 0,
+            "favorites": 0,
+            "shares": 0,
+        }
+        for i in range(15)
+    ]
+    normalized = normalize.normalize_in_memory(
+        profile, "".join(json.dumps(post, ensure_ascii=False) + "\n" for post in posts)
+    )
+    analysis = analyze.analyze_in_memory(
+        profile,
+        normalized.rows,
+        {"platform": "douyin", "task_id": "synthetic", "task_status": "SUCCESS", "analysis_goal": goal},
+    ).analysis
+    result = render_report.render_in_memory(
+        profile=profile,
+        posts_csv=normalized.rows,
+        analysis=analysis,
+        template=_template_with_existing_placeholders(),
+    )
+    md_row = next(line for line in result.markdown.splitlines() if line.startswith("| 触达基线 |"))
+    html_row = result.html.split("<td>触达基线</td>", 1)[1].split("</tr>", 1)[0]
+    for row in (md_row, html_row):
+        assert "峰值 10,000" in row
+        assert "/video/1002" not in row
+        if observed_views == 15:
+            assert "/video/1001" in row
+        else:
+            assert "analysis.json · metric_summary.views" in row
+            assert "/video/" not in row
+    if goal != "曝光" and isinstance(analysis["high_performance"], list):
+        # Only the summary link changes; full performance still picks interaction.
+        assert analysis["high_performance"][0]["post_id"] == "1002"
+        assert "/video/1002" in result.markdown.replace(md_row, "")
+
+
+def test_decision_summary_uses_aggregate_evidence_when_reach_record_cannot_prove_peak():
+    actual = _auditable_performance_item(main_metric="views", value=100, metrics={"views": 100})
+    analysis = {
+        "meta": {"platform": "douyin", "main_sort_metric": "engagement_sum"},
+        "metric_summary": {"views": {"median": 90, "p25": 80, "p75": 100, "maximum": 1000}},
+        "high_performance": [_auditable_performance_item(main_metric="engagement_sum", value=1000)],
+        "performance_axes": {"reach": {"main_metric": "views", "high": [actual]}},
+    }
+    both = render_report.build_decision_summary(analysis)
+    for rendered in both:
+        assert "峰值 1,000" in rendered
+        assert "analysis.json · metric_summary.views" in rendered
+        assert "/video/" not in rendered
 
 
 def test_render_places_decision_summary_before_detailed_sections():

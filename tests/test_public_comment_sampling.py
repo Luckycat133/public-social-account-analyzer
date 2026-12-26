@@ -24,7 +24,9 @@ def test_offline_public_comment_failure_preserves_only_verified_partial_evidence
 
     class FixtureAdapter:
         platform = "douyin"
-        calls = []
+
+        def __init__(self):
+            self.calls = []
 
         def supports(self, url):
             return True

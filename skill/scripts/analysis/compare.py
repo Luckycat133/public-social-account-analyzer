@@ -68,7 +68,11 @@ def _published(row: dict) -> datetime | None:
     # date-only observations cannot be assigned to an exact UTC interval.
     value = row.get("published_at")
     metadata = row.get("platform_metrics")
-    precision = metadata.get("published_at_precision") if isinstance(metadata, dict) else None
+    # CSV recovery preserves explicit precision as a top-level column; the
+    # source adapter's nested field remains authoritative when present.
+    precision = row.get("published_at_precision")
+    if isinstance(metadata, dict):
+        precision = metadata.get("published_at_precision", precision)
     if precision in ("unknown", "date"):
         return None
     # Legacy Weibo/XHS adapters expanded coarse dates into plausible ISO strings

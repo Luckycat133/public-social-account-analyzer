@@ -592,7 +592,7 @@ def _feature_contract_is_coherent(
                 low_only.append(value)
             else:
                 return False
-        key = lambda value: _feature_sort_key(feature.get("field"), value)
+        key = lambda value, f=feature.get("field"): _feature_sort_key(f, value)
         if not (
             feature.get("common_values") == sorted(common, key=key)
             and feature.get("high_only_values") == sorted(high_only, key=key)

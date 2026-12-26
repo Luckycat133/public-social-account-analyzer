@@ -97,15 +97,19 @@ def delete_cached_cookie_records(workspace_root: str, platform: str) -> bool:
 
     Returns True when a file was deleted, False when there was nothing to
     delete or the platform is unsupported. Silently ignores missing files
-    and refuses to follow symlinks.
+    and refuses to follow or unlink symlinks.
     """
     if platform not in _PLATFORM_DOMAINS and platform != "douyin":
         return False
     path = _workspace_cookie_path(workspace_root, platform)
-    if os.path.lexists(path):
-        try:
-            os.unlink(path)
-            return True
-        except OSError:
-            return False
-    return False
+    try:
+        metadata = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        return False
+    try:
+        os.unlink(path)
+        return True
+    except OSError:
+        return False
