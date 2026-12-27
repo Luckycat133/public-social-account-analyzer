@@ -15,7 +15,7 @@ import run_pipeline
 import task_contract as contract
 import validate_model_results as validator
 
-from test_analysis_pipeline import _collection as _other_collection, _tree_snapshot
+from _analysis_pipeline_helpers import _collection as _other_collection, _tree_snapshot
 from test_business_insights import (
     _business_result, _classification_payload, _collection, _minimal_template, _posts,
 )
