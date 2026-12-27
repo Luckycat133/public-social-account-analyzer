@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
     from _pipeline_stages import AnalysisResult, NormalizationResult
-    from _workspace_reader import VerifiedWorkspaceReader
+    from immutable_workspace import VerifiedWorkspaceReader
 
 COLLECTION_REQUIRED_ARTIFACTS = frozenset({
     "source/profile.json",
