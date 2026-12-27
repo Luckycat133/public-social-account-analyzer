@@ -34,377 +34,40 @@ from typing import Any, Dict, Optional
 # --------------------------------------------------------------------------
 # 浏览器二进制自动探测（跨平台）
 # --------------------------------------------------------------------------
-_CANDIDATES: Dict[str, list] = {
-    "darwin": [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
-        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-    ],
-    "linux": [
-        "google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
-        "chrome", "microsoft-edge", "brave-browser", "google-chrome-beta",
-        "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser",
-        "/usr/bin/microsoft-edge", "/snap/bin/chromium",
-    ],
-    "windows": [
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
-    ],
-}
 
+import shutil as _shutil
+import subprocess as _subprocess
+import tempfile as _tempfile
+import time as _time
 
-def _platform_key() -> str:
-    sysname = getattr(os, "uname", lambda: None)()
-    if sysname is not None:
-        s = sysname.sysname if hasattr(sysname, "sysname") else str(sysname)
-    else:
-        s = os.name
-    s = str(s).lower()
-    if s.startswith("darwin") or s == "macos":
-        return "darwin"
-    if "win" in s:
-        return "windows"
-    return "linux"
+from ._browser_cdp_ws import (
+    BrowserError as BrowserError,
+    _CLEANUP_DIAGNOSTIC_CODES as _CLEANUP_DIAGNOSTIC_CODES,
+    _WSClient as _WSClient,
+    _sanitize_cleanup_diagnostics as _sanitize_cleanup_diagnostics,
+)
+from ._browser_discovery import (
+    _CANDIDATES as _CANDIDATES,
+    _PLAYWRIGHT_EXECUTABLE_PATTERNS as _PLAYWRIGHT_EXECUTABLE_PATTERNS,
+    _find_playwright_browsers as _find_playwright_browsers,
+    _free_port as _free_port,
+    _platform_key as _platform_key,
+    _playwright_browser_roots as _playwright_browser_roots,
+    find_browser as find_browser,
+    find_browsers as find_browsers,
+)
 
+def _which(cmd):
+    return shutil.which(cmd)
 
-_PLAYWRIGHT_EXECUTABLE_PATTERNS: Dict[str, tuple[str, ...]] = {
-    "darwin": (
-        "chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium",
-        "chromium_headless_shell-*/chrome-headless-shell-mac*/chrome-headless-shell",
-    ),
-    "linux": (
-        "chromium-*/chrome-linux*/chrome",
-        "chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell",
-    ),
-    "windows": (
-        "chromium-*/chrome-win*/chrome.exe",
-        "chromium_headless_shell-*/chrome-headless-shell-win*/chrome-headless-shell.exe",
-    ),
-}
+def _exists(path):
+    return os.path.exists(path)
 
+def _access(path, mode):
+    return os.access(path, mode)
 
-def _playwright_browser_roots(platform: str) -> list[str]:
-    """Return bounded cache roots without starting Playwright or installing tools."""
-    configured = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
-    if configured and configured != "0":
-        return [os.path.abspath(os.path.expanduser(configured))]
-
-    roots: list[str] = []
-    if platform == "darwin":
-        roots.append(os.path.expanduser("~/Library/Caches/ms-playwright"))
-    elif platform == "windows":
-        local_app_data = os.environ.get("LOCALAPPDATA")
-        if local_app_data:
-            roots.append(os.path.join(local_app_data, "ms-playwright"))
-    else:
-        roots.append(os.path.expanduser("~/.cache/ms-playwright"))
-
-    if configured == "0":
-        try:
-            spec = importlib.util.find_spec("playwright")
-        except (ImportError, ValueError):
-            spec = None
-        if spec is not None and spec.origin:
-            package_dir = os.path.dirname(os.path.abspath(spec.origin))
-            roots.append(
-                os.path.join(package_dir, "driver", "package", ".local-browsers")
-            )
-    return roots
-
-
-def _find_playwright_browsers(platform: str) -> list[str]:
-    """Find every already-provisioned Playwright Chromium executable."""
-    found: list[str] = []
-    patterns = _PLAYWRIGHT_EXECUTABLE_PATTERNS.get(platform, ())
-    for root in _playwright_browser_roots(platform):
-        for pattern in patterns:
-            for candidate in sorted(
-                glob.glob(os.path.join(root, pattern)), reverse=True
-            ):
-                if not os.path.isfile(candidate):
-                    continue
-                if platform != "windows" and not os.access(candidate, os.X_OK):
-                    continue
-                if candidate not in found:
-                    found.append(candidate)
-    return found
-
-
-def find_browsers(explicit: Optional[str] = None) -> list[str]:
-    """Return usable browser candidates in stable preference order.
-
-    An explicit constructor argument or environment override is authoritative.
-    Automatic discovery returns every system candidate followed by every
-    already-provisioned Playwright candidate so startup can fail over without
-    installing software or touching a user's browser profile.
-    """
-    if explicit:
-        return [explicit]
-    env = os.environ.get("BROWSER_BIN") or os.environ.get("CHROME_BIN")
-    if env:
-        return [env]
-    platform = _platform_key()
-    found: list[str] = []
-    for candidate in _CANDIDATES.get(platform, []):
-        resolved = None
-        if "/" in candidate or "\\" in candidate:
-            if os.path.exists(candidate):
-                resolved = candidate
-        else:
-            resolved = shutil.which(candidate)
-        if resolved and resolved not in found:
-            found.append(resolved)
-    for candidate in _find_playwright_browsers(platform):
-        if candidate not in found:
-            found.append(candidate)
-    return found
-
-
-def find_browser(explicit: Optional[str] = None) -> Optional[str]:
-    """探测可用的浏览器二进制路径。
-
-    - 优先使用 explicit 显式路径；
-    - 其次读取 BROWSER_BIN / CHROME_BIN 环境变量；
-    - 再按当前平台候选列表（绝对路径用 os.path.exists，命令名用 shutil.which）探测；
-    - 最后复用已安装的 Playwright Chromium 缓存，不启动 Playwright、不安装浏览器。
-    全部失败返回 None（由调用方决定如何上报，不在此处静默兜底到本机特定路径）。
-    """
-    candidates = find_browsers(explicit)
-    return candidates[0] if candidates else None
-
-
-def _free_port() -> int:
-    """向 OS 借一个当前空闲的 TCP 端口（存在极小竞态，部署场景可接受）。"""
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-    finally:
-        s.close()
-
-
-# --------------------------------------------------------------------------
-# 极简标准库 WebSocket 客户端（仅满足 CDP 文本帧需求）
-# --------------------------------------------------------------------------
-class _WSClient:
-    """无第三方依赖的 WebSocket 客户端，足够驱动 CDP（文本帧 + ping/pong + close）。"""
-
-    def __init__(self, url: str, timeout: float = 15.0):
-        self._url = url
-        self._timeout = timeout
-        self._sock: Optional[socket.socket] = None
-        self._buf = bytearray()
-        self._closed = False
-
-    # -- 握手 --
-    def connect(self) -> None:
-        import urllib.parse as up
-
-        p = up.urlparse(self._url)
-        host = p.hostname or "127.0.0.1"
-        port = p.port or (443 if p.scheme == "wss" else 80)
-        path = p.path or "/"
-        if p.query:
-            path += "?" + p.query
-        raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        raw.settimeout(self._timeout)
-        raw.connect((host, port))
-        # 关键：CDP 握手**不**带 Origin 头（带 Origin 会被部分实现拒绝）
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        req = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            f"Upgrade: websocket\r\n"
-            f"Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            f"Sec-WebSocket-Version: 13\r\n"
-            f"\r\n"
-        )
-        raw.sendall(req.encode("ascii"))
-        # 读取响应头直到 \r\n\r\n
-        header = b""
-        while b"\r\n\r\n" not in header:
-            chunk = raw.recv(4096)
-            if not chunk:
-                raise RuntimeError("WebSocket 握手未收到响应")
-            header += chunk
-            if len(header) > 65536:
-                raise RuntimeError("WebSocket 握手响应过长")
-        status_line = header.split(b"\r\n", 1)[0].decode("ascii", "replace")
-        if "101" not in status_line:
-            raise RuntimeError(f"WebSocket 握手失败: {status_line}")
-        self._sock = raw
-
-    def set_timeout(self, timeout: float) -> None:
-        self._timeout = timeout
-        if self._sock is not None:
-            self._sock.settimeout(timeout)
-
-    # -- 帧收发 --
-    def _read_exact(self, n: int) -> bytes:
-        assert self._sock is not None
-        while len(self._buf) < n:
-            chunk = self._sock.recv(4096)
-            if not chunk:
-                raise RuntimeError("WebSocket 连接在读帧时断开")
-            self._buf += chunk
-        out = bytes(self._buf[:n])
-        del self._buf[:n]
-        return out
-
-    def _send_frame(self, payload: bytes, opcode: int = 0x1) -> None:
-        assert self._sock is not None
-        mask = os.urandom(4)
-        length = len(payload)
-        header = bytearray()
-        header.append(0x80 | opcode)  # FIN + opcode（文本=1）
-        if length < 126:
-            header.append(0x80 | length)
-        elif length < 65536:
-            header.append(0x80 | 126)
-            header += length.to_bytes(2, "big")
-        else:
-            header.append(0x80 | 127)
-            header += length.to_bytes(8, "big")
-        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        self._sock.sendall(bytes(header) + mask + masked)
-
-    def _read_frame(self) -> tuple:
-        assert self._sock is not None
-        b0, b1 = self._read_exact(2)
-        fin = bool(b0 & 0x80)
-        opcode = b0 & 0x0F
-        masked = bool(b1 & 0x80)
-        length = b1 & 0x7F
-        if length == 126:
-            (length,) = struct.unpack(">H", self._read_exact(2))
-        elif length == 127:
-            (length,) = struct.unpack(">Q", self._read_exact(8))
-        payload = self._read_exact(length)
-        if masked:
-            _ = self._read_exact(4)  # 服务端不应掩码，忽略以防万一
-        return fin, opcode, payload
-
-    def send_text(self, text: str) -> None:
-        self._send_frame(text.encode("utf-8"), opcode=0x1)
-
-    MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024
-
-    def recv_message(self) -> Optional[dict]:
-        """读取一个完整文本消息（处理分片 / ping / pong / close）。返回解析后的 dict 或 None。"""
-        assert self._sock is not None
-        fragments: list = []
-        frag_op: Optional[int] = None
-        frag_bytes = 0
-        while True:
-            fin, opcode, payload = self._read_frame()
-            if opcode == 0x8:  # close
-                self._closed = True
-                return None
-            if opcode == 0x9:  # ping -> pong (RFC 6455 §5.4: allowed mid-fragmentation)
-                self._send_frame(payload, opcode=0xA)
-                continue
-            if opcode == 0xA:  # pong
-                continue
-            if opcode == 0x0:  # 续帧
-                if frag_op is None:
-                    return None
-                if frag_bytes + len(payload) > self.MAX_WS_MESSAGE_BYTES:
-                    return None
-                fragments.append(payload)
-                frag_bytes += len(payload)
-                if fin:
-                    effective_opcode = frag_op
-                    data = b"".join(fragments)
-                    fragments.clear()
-                    frag_op = None
-                    frag_bytes = 0
-                    if effective_opcode not in (0x1, 0x2):
-                        return None
-                    try:
-                        return json.loads(data.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        return None
-                continue
-            if opcode in (0x1, 0x2):  # 0x1 文本 / 0x2 二进制
-                if frag_op is not None:
-                    return None
-                if len(payload) > self.MAX_WS_MESSAGE_BYTES:
-                    return None
-                if not fin:
-                    frag_op = opcode
-                    fragments = [payload]
-                    frag_bytes = len(payload)
-                    continue
-                fragments.clear()
-                frag_op = None
-                frag_bytes = 0
-                data = payload
-                try:
-                    return json.loads(data.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    return None
-            return None
-
-    def close(self) -> None:
-        if self._sock is None:
-            return
-        try:
-            self._send_frame(b"", opcode=0x8)
-        except OSError:
-            pass
-        try:
-            self._sock.close()
-        except OSError:
-            pass
-        self._sock = None
-
-
-_CLEANUP_DIAGNOSTIC_CODES = frozenset({
-    "WEBSOCKET_CLOSE_FAILED",
-    "PROCESS_KILL_FAILED",
-    "PROCESS_REAP_FAILED",
-    "PROFILE_REMOVE_FAILED",
-})
-
-
-def _sanitize_cleanup_diagnostics(values: Any) -> tuple[str, ...]:
-    """Keep only fixed lifecycle codes; never carry paths or external text."""
-    if not isinstance(values, (list, tuple, set, frozenset)):
-        return ()
-    safe: list[str] = []
-    for code in values:
-        if (
-            isinstance(code, str)
-            and code in _CLEANUP_DIAGNOSTIC_CODES
-            and code not in safe
-        ):
-            safe.append(code)
-    return tuple(safe)
-
-
-class BrowserError(Exception):
-    """浏览器后端自身的错误（区别于平台返回的业务码）。"""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        diagnostic_code: Optional[str] = None,
-        cleanup_diagnostics: tuple[str, ...] = (),
-        is_cleanup_failure: bool = False,
-    ):
-        super().__init__(message)
-        self.diagnostic_code = diagnostic_code
-        self.cleanup_diagnostics = _sanitize_cleanup_diagnostics(
-            cleanup_diagnostics
-        )
-        self.is_cleanup_failure = is_cleanup_failure
-
+def _isdir(path):
+    return os.path.isdir(path)
 
 # --------------------------------------------------------------------------
 # 浏览器会话（启动 / fetch / 清理）

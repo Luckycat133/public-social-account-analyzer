@@ -9,7 +9,7 @@ import collect
 from collectors.douyin import DouyinError
 from immutable_workspace import ANALYSIS_ARTIFACTS, verify_committed_workspace
 from run_pipeline import COLLECTION_ARTIFACTS, run_pipeline
-from test_analysis_pipeline import _minimal_template, _sample_post, _sample_profile
+from _analysis_pipeline_helpers import _minimal_template, _sample_post, _sample_profile
 
 FIXTURES = json.loads((Path(__file__).with_name("fixtures") / "public-comment-sampling-v1.json").read_text())
 RATE_RESPONSE_SENTINEL = "private-response-must-not-be-persisted"
