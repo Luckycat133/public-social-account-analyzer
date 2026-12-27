@@ -359,7 +359,6 @@ def test_single_post_failure_continues():
 def test_collection_task_is_partial_when_a_post_is_partial(
     monkeypatch, tmp_path
 ):
-    import collect
 
     class PartialBilibiliAdapter:
         platform = "bilibili"
@@ -507,7 +506,6 @@ def test_normalize_post_marks_explicit_status_as_declared():
 def test_all_comments_persist_returns_parents_and_honest_outcomes(
     monkeypatch, tmp_path
 ):
-    import collect
 
     class CommentAdapter:
         platform = "douyin"
@@ -600,7 +598,6 @@ def test_all_comments_persist_returns_parents_and_honest_outcomes(
 def test_comment_artifact_normalizes_allowlist_dedupes_and_rejects_malformed(
     monkeypatch, tmp_path
 ):
-    import collect
 
     class BoundaryAdapter:
         platform = "douyin"

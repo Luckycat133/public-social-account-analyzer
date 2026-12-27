@@ -4,7 +4,6 @@ import pytest
 
 from _douyin_test_helpers import *  # noqa: F401,F403
 import json
-import pytest
 from collectors._constants import STOP_LOGIN, STOP_PARSER_FAILED, STOP_RATE_LIMITED, STOP_VERIFICATION
 from collectors.base import BaseCollector
 
@@ -76,7 +75,7 @@ def test_collect_post_detail_id_only_ssr_uses_exactly_one_browser_fallback(
 def test_collect_post_detail_id_only_ssr_fails_when_browser_fallback_is_disabled(
     monkeypatch,
 ):
-    from collectors.douyin import DouyinCollector, DouyinError, STOP_PARSER_FAILED
+    from collectors.douyin import DouyinCollector, DouyinError
 
     collector = DouyinCollector(
         browser_fallback=False,
@@ -108,7 +107,7 @@ def test_collect_post_detail_id_only_ssr_fails_when_browser_fallback_is_disabled
 def test_collect_post_detail_id_only_conflict_fails_before_browser(
     monkeypatch, conflicting_identity
 ):
-    from collectors.douyin import DouyinCollector, DouyinError, STOP_PARSER_FAILED
+    from collectors.douyin import DouyinCollector, DouyinError
 
     browser_calls = []
     collector = DouyinCollector(
@@ -194,7 +193,7 @@ def test_collect_post_detail_empty_desc_with_known_empty_hashtags_is_trusted_ssr
     )
 
 def test_collect_post_detail_respects_the_browser_fallback_disable_switch(monkeypatch):
-    from collectors.douyin import DouyinCollector, DouyinError, STOP_PARSER_FAILED
+    from collectors.douyin import DouyinCollector, DouyinError
 
     collector = DouyinCollector(
         browser_fallback=False,
@@ -268,7 +267,7 @@ def test_collect_post_detail_does_not_report_success_after_browser_cleanup_failu
     monkeypatch,
 ):
     from collectors._douyin_browser_transport import DouyinBrowserResult
-    from collectors.douyin import DouyinCollector, DouyinError, STOP_PARSER_FAILED
+    from collectors.douyin import DouyinCollector, DouyinError
 
     collector = DouyinCollector(
         browser_collect_detail=lambda **_request: DouyinBrowserResult(
@@ -313,7 +312,7 @@ def test_collect_post_detail_rechecks_raw_and_normalized_browser_identity(
 ):
     """Removing any collector-boundary identity check must make this test fail."""
     from collectors._douyin_browser_transport import DouyinBrowserResult
-    from collectors.douyin import DouyinCollector, DouyinError, STOP_PARSER_FAILED
+    from collectors.douyin import DouyinCollector, DouyinError
 
     browser_item = {
         **AWEME,
@@ -342,7 +341,7 @@ def test_collect_post_detail_rechecks_raw_and_normalized_browser_identity(
 def test_collect_post_detail_rejects_a_multi_item_browser_payload(monkeypatch):
     """The known-item fallback must not become an implicit discovery channel."""
     from collectors._douyin_browser_transport import DouyinBrowserResult
-    from collectors.douyin import DouyinCollector, DouyinError, STOP_PARSER_FAILED
+    from collectors.douyin import DouyinCollector, DouyinError
 
     collector = DouyinCollector(
         browser_collect_detail=lambda **_request: DouyinBrowserResult(
@@ -373,7 +372,7 @@ def test_collect_post_detail_fails_closed_on_a_malformed_single_browser_item(
     monkeypatch,
 ):
     from collectors._douyin_browser_transport import DouyinBrowserResult
-    from collectors.douyin import DouyinCollector, DouyinError, STOP_PARSER_FAILED
+    from collectors.douyin import DouyinCollector, DouyinError
 
     collector = DouyinCollector(
         browser_collect_detail=lambda **_request: DouyinBrowserResult(
@@ -394,7 +393,7 @@ def test_collect_post_detail_does_not_fallback_past_an_explicit_ssr_id_conflict(
 ):
     """Treating an SSR identity conflict as mere absence must make this test fail."""
     from collectors._douyin_browser_transport import DouyinBrowserResult
-    from collectors.douyin import DouyinCollector, DouyinError, STOP_PARSER_FAILED
+    from collectors.douyin import DouyinCollector, DouyinError
 
     browser_calls = []
 
@@ -623,7 +622,7 @@ def test_run_persists_partial_douyin_posts_before_marking_task_partial(monkeypat
     assert "must not be written" not in report
 
 def test_all_disabled_browser_records_requested_and_launched_false():
-    from collectors.douyin import DouyinCollector, DouyinError, STOP_PARSER_FAILED
+    from collectors.douyin import DouyinCollector, DouyinError
 
     collector = DouyinCollector(browser_fallback=False)
 

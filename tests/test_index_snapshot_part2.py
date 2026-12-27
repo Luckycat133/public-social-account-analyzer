@@ -516,7 +516,7 @@ def test_profile_freshness_baseline_requires_observed_at():
     incomplete evidence dict, the failure must surface as the documented
     EvidenceError type, not an unhandled KeyError.
     """
-    from import_index_snapshot import _profile_freshness_baseline, EvidenceError
+    from import_index_snapshot import _profile_freshness_baseline
 
     with pytest.raises(EvidenceError, match="observed_at"):
         _profile_freshness_baseline({})

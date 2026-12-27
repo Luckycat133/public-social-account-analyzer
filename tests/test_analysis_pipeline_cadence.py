@@ -11,7 +11,6 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-import pytest
 from analysis import analyze
 import immutable_workspace as workspace
 from analysis import normalize

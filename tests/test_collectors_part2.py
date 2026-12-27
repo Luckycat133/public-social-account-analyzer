@@ -117,7 +117,6 @@ class _SafeCommentAdapter:
     ],
 )
 def test_comment_parent_urls_are_platform_canonical(platform, post, expected):
-    import collect
 
     assert collect._valid_comment_parent(platform, post) == expected
 
@@ -135,7 +134,6 @@ def test_comment_parent_urls_are_platform_canonical(platform, post, expected):
     ids=("failed", "deleted", "restricted", "pinned", "repost", "promoted"),
 )
 def test_comment_parent_rejects_six_analysis_ineligible_classes(overrides):
-    import collect
 
     post = {
         "platform": "douyin",
@@ -151,7 +149,6 @@ def test_comment_parent_rejects_six_analysis_ineligible_classes(overrides):
 def test_comment_collection_attempts_only_distinct_valid_unflagged_parents(
     monkeypatch, tmp_path
 ):
-    import collect
 
     class EligibilityAdapter(_SafeCommentAdapter):
         def __init__(self):
@@ -229,7 +226,6 @@ def test_comment_collection_attempts_only_distinct_valid_unflagged_parents(
 def test_douyin_item_url_is_canonical_before_calls_and_persistence(
     monkeypatch, tmp_path, capsys
 ):
-    import collect
 
     secret_url = (
         "https://iesdouyin.com/video/7001?token=QUERY_SECRET"
@@ -297,7 +293,6 @@ def test_douyin_item_url_is_canonical_before_calls_and_persistence(
 def test_account_and_all_artifact_urls_are_canonical_or_null(
     monkeypatch, tmp_path, capsys
 ):
-    import collect
 
     supplied_url = (
         "https://iesdouyin.com/user/public_account/?token=ACCOUNT_SECRET"
@@ -412,7 +407,6 @@ def test_account_and_all_artifact_urls_are_canonical_or_null(
 def test_invalid_supported_profile_url_is_rejected_before_adapter_calls(
     monkeypatch, tmp_path, profile_url, expected_support_calls
 ):
-    import collect
 
     class OverbroadAdapter(_SafeCommentAdapter):
         def __init__(self):
@@ -486,7 +480,6 @@ def test_item_url_policy_rejects_params_and_nonexact_authority(platform, value):
 def test_adapter_failure_text_is_sanitized_at_every_output_boundary(
     monkeypatch, tmp_path, capsys, failure_stage, expected_code
 ):
-    import collect
 
     event_timestamp = "2026-07-27T16:45:00+08:00"
     monkeypatch.setattr(
@@ -561,7 +554,6 @@ def test_adapter_failure_text_is_sanitized_at_every_output_boundary(
 
 def test_adapter_load_exception_text_is_not_printed(monkeypatch, capsys):
     import builtins
-    import collect
 
     original_import = builtins.__import__
 
@@ -579,7 +571,6 @@ def test_adapter_load_exception_text_is_not_printed(monkeypatch, capsys):
 
 
 def test_report_writer_sanitizes_untrusted_error_metadata(tmp_path):
-    import collect
 
     collect._write_report(
         _SafeCommentAdapter(),
@@ -605,7 +596,6 @@ def test_report_writer_sanitizes_untrusted_error_metadata(tmp_path):
 
 
 def test_failure_report_summarizes_success_errors_and_stop_stage(tmp_path):
-    import collect
 
     collect._write_report(
         _SafeCommentAdapter(),
@@ -633,7 +623,6 @@ def test_failure_report_summarizes_success_errors_and_stop_stage(tmp_path):
 def test_post_list_failure_persists_safe_platform_response_code(
     monkeypatch, tmp_path, capsys
 ):
-    import collect
 
     class RestrictedError(Exception):
         stop_reason = "RATE_LIMITED"

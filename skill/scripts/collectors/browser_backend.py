@@ -57,12 +57,6 @@ from ._browser_discovery import (
     find_browsers as find_browsers,
 )
 
-# Alias module-level names for monkeypatching
-shutil = _shutil
-subprocess = _subprocess
-tempfile = _tempfile
-time = _time
-
 def _which(cmd):
     return shutil.which(cmd)
 

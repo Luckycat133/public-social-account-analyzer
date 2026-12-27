@@ -342,6 +342,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     except WorkspaceCommitIndeterminate:
         print("[INDETERMINATE] 索引产物提交状态无法确认", file=sys.stderr)
+        _INDETERMINATE_EXIT_CODE = 4
         return _INDETERMINATE_EXIT_CODE
     except EmptyEvidenceError as exc:
         print(f"[EMPTY] {exc}", file=sys.stderr)

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    from _pipeline_stages import AnalysisResult, NormalizationResult
+    from _workspace_reader import VerifiedWorkspaceReader
 
 COLLECTION_REQUIRED_ARTIFACTS = frozenset({
     "source/profile.json",

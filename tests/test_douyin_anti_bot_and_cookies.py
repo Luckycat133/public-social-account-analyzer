@@ -4,7 +4,6 @@ import pytest
 
 from _douyin_test_helpers import *  # noqa: F401,F403
 import json
-import pytest
 from collectors._constants import STOP_LOGIN, STOP_PARSER_FAILED, STOP_RATE_LIMITED, STOP_VERIFICATION
 from collectors.base import BaseCollector
 
@@ -218,7 +217,7 @@ def test_collector_maps_cleanup_diagnostic_to_parser_failure_with_partial_posts(
 ):
     """Cleanup failure is a parser failure and retains any normalized evidence."""
     from collectors._douyin_browser_transport import DouyinBrowserResult
-    from collectors.douyin import DouyinCollector, DouyinError, STOP_PARSER_FAILED
+    from collectors.douyin import DouyinCollector, DouyinError
 
     collector = DouyinCollector(
         browser_collect=lambda **kwargs: DouyinBrowserResult(

@@ -1,18 +1,69 @@
 from __future__ import annotations
 
 import csv
-import html
+import hashlib
 import io
 import json
 import math
 import re
 import sys
 from contextlib import ExitStack, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Iterator
-from zoneinfo import ZoneInfo
+from typing import TYPE_CHECKING, Any, Iterator
+
+if TYPE_CHECKING:
+    from dataclasses import dataclass
+
+    from analysis.normalize import CSV_COLUMNS as CSV_COLUMNS
+    from analysis.normalize import normalize_in_memory as normalize_in_memory
+    from collectors.url_policy import canonical_item_url as canonical_item_url
+    from csv_contract import deserialize_csv_row as deserialize_csv_row
+    from immutable_workspace import (
+        ANALYSIS_ARTIFACTS as ANALYSIS_ARTIFACTS,
+    )
+    from immutable_workspace import (
+        FORMAT as FORMAT,
+    )
+    from immutable_workspace import (
+        VerifiedWorkspaceReader as VerifiedWorkspaceReader,
+    )
+    from immutable_workspace import (
+        WorkspaceError as WorkspaceError,
+    )
+
+    @dataclass(frozen=True)
+    class BoundSnapshot:
+        collection_digest: str
+        analysis_digest: str
+        platform: str
+        profile: dict[str, Any]
+        source_posts: list[dict[str, Any]]
+        normalized_posts: list[dict[str, Any]]
+        analysis: dict[str, Any]
+        collection_task: dict[str, Any]
+        analysis_task: dict[str, Any]
+        markdown: str
+        html: str
+
+    class AcceptanceError(ValueError):
+        """The workspaces or truth artifact cannot support an acceptance score."""
+
+    COLLECTION_ARTIFACTS: frozenset[str] = frozenset()
+    COLLECTION_REQUIRED: frozenset[str] = frozenset()
+    ANALYSIS_REQUIRED: frozenset[str] = frozenset()
+    PROFILE_FIELDS: tuple[str, ...] = ()
+    DOUYIN_PROFILE_FIELDS: tuple[str, ...] = ()
+    PLATFORM_POST_FIELDS: dict[str, tuple[str, ...]] = {}
+    OBSERVATION_FIELDS: frozenset[str] = frozenset()
+    OBSERVATION_STATES: frozenset[str] = frozenset()
+    MIN_POST_SAMPLE: int = 10
+    SELECTION_METHOD: str = ""
+    TRUTH_SCHEMA: str = ""
+    _MARKDOWN_HTML_COMMENT: re.Pattern[str] = re.compile("")
+    _MARKDOWN_FENCED_CODE: re.Pattern[str] = re.compile("")
+    _MARKDOWN_INLINE_LINK: re.Pattern[str] = re.compile("")
 
 def _bind_host_globals(host_globals: dict[str, Any]) -> None:
     g = globals()
@@ -640,9 +691,9 @@ class _AnchorTargetParser(HTMLParser):
         for name, value in attrs:
             if name.lower() == "href" and isinstance(value, str):
                 self.targets.add(value)
-def _html_link_targets(html: str) -> set[str]:
+def _html_link_targets(markup: str) -> set[str]:
     parser = _AnchorTargetParser()
-    parser.feed(html)
+    parser.feed(markup)
     parser.close()
     return parser.targets
 def _pipeline_integrity(snapshot: BoundSnapshot) -> dict[str, Any]:

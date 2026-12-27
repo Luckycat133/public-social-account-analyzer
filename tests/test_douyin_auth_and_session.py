@@ -4,7 +4,6 @@ import pytest
 
 from _douyin_test_helpers import *  # noqa: F401,F403
 import json
-import pytest
 from collectors._constants import STOP_LOGIN, STOP_PARSER_FAILED, STOP_RATE_LIMITED, STOP_VERIFICATION
 from collectors.base import BaseCollector
 
@@ -347,7 +346,7 @@ def test_ssr_profile_rejects_conflicting_account_without_cache_fallback(
     monkeypatch, conflicting_user
 ):
     """Explicit SSR account mismatch fails closed and cannot emit cached output."""
-    from collectors.douyin import DouyinCollector, DouyinError, STOP_PARSER_FAILED
+    from collectors.douyin import DouyinCollector, DouyinError
 
     collector = DouyinCollector()
     collector._cache_browser_profile(

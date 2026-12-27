@@ -4,7 +4,6 @@ import pytest
 
 from _douyin_test_helpers import *  # noqa: F401,F403
 import json
-import pytest
 from collectors._constants import STOP_LOGIN, STOP_PARSER_FAILED, STOP_RATE_LIMITED, STOP_VERIFICATION
 from collectors.base import BaseCollector
 
