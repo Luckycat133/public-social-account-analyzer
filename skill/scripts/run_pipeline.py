@@ -104,9 +104,6 @@ EVIDENCE_DELIVERY_ARTIFACTS = frozenset({
     "final-response.md",
 })
 
-class PipelineError(RuntimeError):
-    """A pre-commit phase failed; no analysis workspace was published."""
-
 @dataclass(frozen=True)
 class PipelineResult:
     workspace: str
@@ -115,7 +112,7 @@ class PipelineResult:
     phase_results: dict[str, str]
 
 from pipeline_helpers import (
-    PipelineError as _HelperPipelineError,
+    PipelineError,
     _wrap_payload_error as _wrap_payload_error,
     _json_object as _json_object,
     _jsonl_bytes as _jsonl_bytes,
@@ -723,7 +720,7 @@ def main(argv: list[str] | None = None) -> int:
     except WorkspaceCommitIndeterminate:
         print("[INDETERMINATE] analysis commit could not be confirmed", file=sys.stderr)
         return 4
-    except (PipelineError, _HelperPipelineError, WorkspaceError, OSError) as exc:
+    except (PipelineError, WorkspaceError, OSError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
     if message is not None:
