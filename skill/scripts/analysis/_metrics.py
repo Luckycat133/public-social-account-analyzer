@@ -520,8 +520,10 @@ def _base_post_evidence_fields(p: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def compute_high_low(valid: List[Dict[str, Any]], main_metric: str) -> Optional[Dict[str, Any]]:
-    measured_items = _measured_metric_items(valid, main_metric)
+def _rank_measured_items(
+    measured_items: List[Tuple[Dict[str, Any], float]], main_metric: str
+) -> Optional[Dict[str, Any]]:
+    """Select high/low rows without building main-report-only evidence summaries."""
     n_meas = len(measured_items)
     if n_meas < MIN_SAMPLE_FOR_HIGH_LOW:
         return None
@@ -551,7 +553,6 @@ def compute_high_low(valid: List[Dict[str, Any]], main_metric: str) -> Optional[
 
     high_items = [to_item(t, i + 1) for i, t in enumerate(high)]
     low_items = [to_item(t, n_meas - k + i + 1) for i, t in enumerate(low)]
-    selected_items = high_items + low_items
     return {
         "high": high_items,
         "low": low_items,
@@ -559,8 +560,20 @@ def compute_high_low(valid: List[Dict[str, Any]], main_metric: str) -> Optional[
         "measured_count": n_meas,
         "main_metric_median": main_metric_median,
         "main_metric": main_metric,
+    }
+
+
+def _high_low_from_measured(
+    measured_items: List[Tuple[Dict[str, Any], float]], main_metric: str
+) -> Optional[Dict[str, Any]]:
+    ranking = _rank_measured_items(measured_items, main_metric)
+    if ranking is None:
+        return None
+    high_items, low_items = ranking["high"], ranking["low"]
+    return {
+        **ranking,
         "note": "高低表现仅描述样本中的相关特征,不构成因果结论(§6.4)",
-        "evidence_coverage": _evidence_coverage(selected_items),
+        "evidence_coverage": _evidence_coverage(high_items + low_items),
         "core_insights": [
             _core_insight("performance-high", "high_performance", "高表现", main_metric, high_items),
             _core_insight("performance-low", "low_performance", "低表现", main_metric, low_items),
@@ -568,14 +581,18 @@ def compute_high_low(valid: List[Dict[str, Any]], main_metric: str) -> Optional[
     }
 
 
+def compute_high_low(valid: List[Dict[str, Any]], main_metric: str) -> Optional[Dict[str, Any]]:
+    return _high_low_from_measured(_measured_metric_items(valid, main_metric), main_metric)
+
+
 def _performance_axis(valid: List[Dict[str, Any]], metric: str) -> Dict[str, Any]:
-    result = compute_high_low(valid, metric)
-    measured_count = len(_measured_metric_items(valid, metric))
+    measured_items = _measured_metric_items(valid, metric)
+    result = _rank_measured_items(measured_items, metric)
     if result is None:
         return {
             "status": "INSUFFICIENT_SAMPLE",
             "main_metric": metric,
-            "measured_count": measured_count,
+            "measured_count": len(measured_items),
             "high": [],
             "low": [],
         }
@@ -620,10 +637,9 @@ def _build_performance_summary(
     metric_note: Optional[str],
 ) -> Tuple[Any, Any, Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]:
     measured_items = _measured_metric_items(valid, main_metric)
-    measured_count = len(measured_items)
-    main_metric_median = _main_metric_median(measured_items)
-    hl = None if measured_count == 0 else compute_high_low(valid, main_metric)
+    hl = _high_low_from_measured(measured_items, main_metric)
     if hl is None:
+        measured_count = len(measured_items)
         high_performance: Any = "INSUFFICIENT_SAMPLE"
         low_performance: Any = "INSUFFICIENT_SAMPLE"
         evidence_coverage = _empty_evidence_coverage()
@@ -637,7 +653,7 @@ def _build_performance_summary(
             "status": "INSUFFICIENT_SAMPLE",
             "main_metric": main_metric,
             "measured_count": measured_count,
-            "main_metric_median": main_metric_median,
+            "main_metric_median": _main_metric_median(measured_items),
             "reason": status_reason,
             "metric_note": metric_note,
         }

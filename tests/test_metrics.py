@@ -99,6 +99,41 @@ def test_high_low_uses_ceil_twenty_percent_of_measured_posts(
     assert len(result["low"]) == expected_group_size
 
 
+@pytest.mark.parametrize("measured_count", [0, 14, 15, 16])
+def test_each_ranking_measures_each_post_once_and_keeps_evidence(monkeypatch, measured_count):
+    from analysis import _metrics
+
+    rows = [
+        _evidenced_high_low_post(index, index if index < measured_count else None)
+        for index in range(20)
+    ]
+    calls = []
+    metric_value = _metrics.post_metric_value
+
+    def counted(post, metric):
+        calls.append((post["post_id"], metric))
+        return metric_value(post, metric)
+
+    monkeypatch.setattr(_metrics, "post_metric_value", counted)
+    expected_calls = [(row["post_id"], "views") for row in rows]
+    high, low, meta, coverage, insights = analyze._build_performance_summary(rows, "views", None)
+    assert calls == expected_calls
+    calls.clear()
+    axis = analyze._performance_axis(rows, "views")
+    assert calls == expected_calls
+    assert axis["measured_count"] == meta["measured_count"] == measured_count
+    assert meta["main_metric_median"] == ((measured_count - 1) / 2 if measured_count else None)
+    if measured_count < 15:
+        assert axis["status"] == meta["status"] == high == low == "INSUFFICIENT_SAMPLE"
+        assert axis["high"] == axis["low"] == insights == []
+        assert coverage["selected_count"] == 0
+    else:
+        assert axis["status"] == meta["status"] == "ok"
+        assert axis["high"] == high and axis["low"] == low
+        assert coverage["complete_count"] == len(high) + len(low)
+        assert [item["kind"] for item in insights] == ["high_performance", "low_performance"]
+
+
 def test_high_low_insufficient_reason_uses_measured_not_valid_count():
     rows = [
         _high_low_post(index, index + 1 if index < 14 else None)
