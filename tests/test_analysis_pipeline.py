@@ -3422,3 +3422,32 @@ def test_model_preflight_and_final_reject_same_invalid_sealed_collection(
         assert "secret-status" not in result.stderr
         assert _tree_snapshot(tmp_path) == before
         assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("post_overrides", "task_overrides"),
+    [
+        ({"is_pinned": True}, {}),
+        ({"collection_status": "RESTRICTED"}, {}),
+        ({}, {"date_from": "2027-01-01T00:00:00+08:00", "date_to": "2027-01-31T23:59:59+08:00"}),
+    ],
+    ids=["all-flagged", "all-restricted", "outside-window"],
+)
+def test_model_preflight_requires_analyzable_sample_after_filters(
+    tmp_path, post_overrides, task_overrides
+):
+    """A normalized identifier is not necessarily an eligible analysis post."""
+    pipeline = _pipeline_module()
+    source, _ = _collection(
+        tmp_path, posts=[dict(_sample_post(), **post_overrides)],
+        task_overrides=task_overrides,
+    )
+    common = [sys.executable, "-E", "-S", "-B", str(Path(pipeline.__file__)), "--input", str(source)]
+    before = _tree_snapshot(tmp_path)
+    output = tmp_path / "analysis"
+    for args in (["--validate-only"], ["--output", str(output)]):
+        result = subprocess.run(common + args, capture_output=True, text=True, check=False)
+        assert result.returncode == 2, (args, result.stdout, result.stderr)
+        assert "ANALYZE failed: no analyzable rows" in result.stderr
+        assert _tree_snapshot(tmp_path) == before
+        assert not output.exists()

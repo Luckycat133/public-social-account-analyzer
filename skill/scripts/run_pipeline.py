@@ -176,6 +176,55 @@ def _read_insight_results(path: str, label: str) -> tuple[bytes, dict[str, Any]]
     return payload, _insight_json(payload, label)
 
 
+@dataclass(frozen=True)
+class _ModelInputs:
+    classification_payload: bytes | None
+    classification_results: list[dict[str, Any]] | None
+    classification_results_sha256: str | None
+    business_insight_payload: bytes | None
+    business_insight_results: dict[str, Any] | None
+    comment_insight_payload: bytes | None
+    comment_insight_results: dict[str, Any] | None
+    comment_insight_results_sha256: str | None
+
+
+def _read_model_inputs(
+    *,
+    classification_results_path: str | None,
+    business_insight_results_path: str | None,
+    comment_insight_results_path: str | None,
+) -> _ModelInputs:
+    """Bind validated model values and their digests to the original bytes once."""
+    classification_payload, classification_results = (
+        _read_classification_results(classification_results_path)
+        if classification_results_path is not None else (None, None)
+    )
+    business_payload, business_results = (
+        _read_insight_results(business_insight_results_path, "business insight")
+        if business_insight_results_path is not None else (None, None)
+    )
+    comment_payload, comment_results = (
+        _read_insight_results(comment_insight_results_path, "comment insight")
+        if comment_insight_results_path is not None else (None, None)
+    )
+    return _ModelInputs(
+        classification_payload=classification_payload,
+        classification_results=classification_results,
+        classification_results_sha256=(
+            hashlib.sha256(classification_payload).hexdigest()
+            if classification_payload is not None else None
+        ),
+        business_insight_payload=business_payload,
+        business_insight_results=business_results,
+        comment_insight_payload=comment_payload,
+        comment_insight_results=comment_results,
+        comment_insight_results_sha256=(
+            hashlib.sha256(comment_payload).hexdigest()
+            if comment_payload is not None else None
+        ),
+    )
+
+
 def _jsonl_record_count(payload: bytes, label: str) -> int:
     try:
         text = payload.decode("utf-8")
@@ -444,6 +493,56 @@ def _phase(name: str, function: Callable, *args, **kwargs):
         raise
     except Exception as exc:  # noqa: BLE001
         raise PipelineError(f"{name} failed: {exc}") from exc
+
+
+def _normalize_collection(collection: _AnalysisCollectionInput) -> NormalizationResult:
+    result = _phase(
+        "NORMALIZE", normalize_in_memory, collection.profile,
+        collection.payloads["source/posts.jsonl"],
+    )
+    if result.coverage.get("valid_count", 0) < 1:
+        raise PipelineError("NORMALIZE failed: no analyzable rows")
+    return result
+
+
+def _analyze_collection(
+    collection: _AnalysisCollectionInput,
+    normalization: NormalizationResult,
+    model_inputs: _ModelInputs,
+    *,
+    source_digest: str,
+    phase_name: str,
+    derived_task_id: str | None = None,
+    with_taxonomy_prompt: bool = False,
+    with_business_insights: bool = False,
+    with_comment_insights: bool = False,
+) -> AnalysisResult:
+    """Run the same analysis contract for validation and final delivery."""
+    analysis_params = dict(collection.task, analysis_goal=collection.analysis_goal)
+    if derived_task_id is not None:
+        analysis_params["task_id"] = derived_task_id
+    result = _phase(
+        phase_name,
+        analyze_in_memory,
+        collection.profile,
+        normalization.rows,
+        analysis_params,
+        classification_results=model_inputs.classification_results,
+        with_taxonomy_prompt=with_taxonomy_prompt,
+        business_insight_results=model_inputs.business_insight_results,
+        with_business_insights=with_business_insights,
+        collection_commit_sha256=source_digest,
+        classification_results_sha256=model_inputs.classification_results_sha256,
+        comment_insight_results=model_inputs.comment_insight_results,
+        with_comment_insights=with_comment_insights,
+        comment_insight_results_sha256=model_inputs.comment_insight_results_sha256,
+        comments_payload=collection.payloads.get("source/comments.jsonl"),
+    )
+    # Normalized IDs can all be outside the requested date window or excluded
+    # by collection status/flags. Neither mode may validate an empty sample.
+    if (result.analysis.get("sample_boundary") or {}).get("valid", 0) < 1:
+        raise PipelineError("ANALYZE failed: no analyzable rows")
+    return result
 
 
 def _normalization_status(result: NormalizationResult) -> str:
@@ -898,32 +997,10 @@ def validate_pipeline_inputs(
         raise PipelineError(
             "comment insight results are required for delivery validation"
         )
-    classification_payload: bytes | None = None
-    classification_results: list[dict[str, Any]] | None = None
-    if classification_results_path is not None:
-        classification_payload, classification_results = (
-            _read_classification_results(classification_results_path)
-        )
-    classification_digest = (
-        hashlib.sha256(classification_payload).hexdigest()
-        if classification_payload is not None
-        else None
-    )
-    business_results = (
-        _read_insight_results(business_insight_results_path, "business insight")[1]
-        if business_insight_results_path is not None
-        else None
-    )
-    comment_payload: bytes | None = None
-    comment_results: dict[str, Any] | None = None
-    if comment_insight_results_path is not None:
-        comment_payload, comment_results = _read_insight_results(
-            comment_insight_results_path, "comment insight"
-        )
-    comment_digest = (
-        hashlib.sha256(comment_payload).hexdigest()
-        if comment_payload is not None
-        else None
+    model_inputs = _read_model_inputs(
+        classification_results_path=classification_results_path,
+        business_insight_results_path=business_insight_results_path,
+        comment_insight_results_path=comment_insight_results_path,
     )
     try:
         reader_context = VerifiedWorkspaceReader.open(
@@ -934,28 +1011,13 @@ def validate_pipeline_inputs(
 
     with reader_context as reader:
         collection = _read_analysis_collection(reader)
-        normalization = _phase(
-            "NORMALIZE", normalize_in_memory, collection.profile,
-            collection.payloads["source/posts.jsonl"],
-        )
-        if normalization.coverage.get("valid_count", 0) < 1:
-            raise PipelineError("NORMALIZE failed: no analyzable rows")
-        analysis_params = dict(collection.task, analysis_goal=collection.analysis_goal)
-        result = _phase(
-            "VALIDATE_MODEL_RESULTS",
-            analyze_in_memory,
-            collection.profile,
-            normalization.rows,
-            analysis_params,
-            classification_results=classification_results,
-            business_insight_results=business_results,
-            with_business_insights=business_results is not None,
-            collection_commit_sha256=reader.source_digest,
-            classification_results_sha256=classification_digest,
-            comment_insight_results=comment_results,
-            with_comment_insights=comment_results is not None,
-            comment_insight_results_sha256=comment_digest,
-            comments_payload=collection.payloads.get("source/comments.jsonl"),
+        normalization = _normalize_collection(collection)
+        result = _analyze_collection(
+            collection, normalization, model_inputs,
+            source_digest=reader.source_digest,
+            phase_name="VALIDATE_MODEL_RESULTS",
+            with_business_insights=model_inputs.business_insight_results is not None,
+            with_comment_insights=model_inputs.comment_insight_results is not None,
         )
         if require_delivery_ready:
             _require_complete_analysis_status(_analysis_status(result))
@@ -1002,33 +1064,10 @@ def run_pipeline(
             template_text = _load_default_template()
         if not isinstance(template_text, str) or not template_text:
             raise PipelineError("report template is missing or empty")
-        classification_payload: bytes | None = None
-        classification_results: list[dict[str, Any]] | None = None
-        if classification_results_path is not None:
-            classification_payload, classification_results = (
-                _read_classification_results(classification_results_path)
-            )
-        classification_results_sha256 = (
-            hashlib.sha256(classification_payload).hexdigest()
-            if classification_payload is not None
-            else None
-        )
-        business_insight_payload: bytes | None = None
-        business_insight_results: dict[str, Any] | None = None
-        if business_insight_results_path is not None:
-            business_insight_payload, business_insight_results = (
-                _read_insight_results(business_insight_results_path, "business insight")
-            )
-        comment_insight_payload: bytes | None = None
-        comment_insight_results: dict[str, Any] | None = None
-        if comment_insight_results_path is not None:
-            comment_insight_payload, comment_insight_results = (
-                _read_insight_results(comment_insight_results_path, "comment insight")
-            )
-        comment_insight_results_sha256 = (
-            hashlib.sha256(comment_insight_payload).hexdigest()
-            if comment_insight_payload is not None
-            else None
+        model_inputs = _read_model_inputs(
+            classification_results_path=classification_results_path,
+            business_insight_results_path=business_insight_results_path,
+            comment_insight_results_path=comment_insight_results_path,
         )
 
         try:
@@ -1057,36 +1096,19 @@ def run_pipeline(
             raise PipelineError(f"collection task contract is invalid: {exc}") from exc
 
         with execution_timer.phase("normalization"):
-            normalization = _phase(
-                "NORMALIZE", normalize_in_memory, profile, posts_payload
-            )
-        if normalization.coverage.get("valid_count", 0) < 1:
-            raise PipelineError("NORMALIZE failed: no analyzable rows")
+            normalization = _normalize_collection(collection)
         normalization_status = _normalization_status(normalization)
 
-        analysis_params = dict(source_task)
-        analysis_params["task_id"] = derived_task_id
-        analysis_params["analysis_goal"] = analysis_goal
         with execution_timer.phase("analysis"):
-            analysis = _phase(
-                "ANALYZE",
-                analyze_in_memory,
-                profile,
-                normalization.rows,
-                analysis_params,
-                classification_results=classification_results,
+            analysis = _analyze_collection(
+                collection, normalization, model_inputs,
+                source_digest=reader.source_digest,
+                phase_name="ANALYZE",
+                derived_task_id=derived_task_id,
                 with_taxonomy_prompt=with_taxonomy_prompt,
-                business_insight_results=business_insight_results,
                 with_business_insights=with_business_insights,
-                collection_commit_sha256=reader.source_digest,
-                classification_results_sha256=classification_results_sha256,
-                comment_insight_results=comment_insight_results,
                 with_comment_insights=with_comment_insights,
-                comment_insight_results_sha256=comment_insight_results_sha256,
-                comments_payload=collection.payloads.get("source/comments.jsonl"),
             )
-        if (analysis.analysis.get("sample_boundary") or {}).get("valid", 0) < 1:
-            raise PipelineError("ANALYZE failed: no analyzable rows")
         analysis_status = _analysis_status(analysis)
         if require_delivery_ready:
             _require_complete_analysis_status(analysis_status)
@@ -1195,9 +1217,9 @@ def run_pipeline(
             artifacts["taxonomy-result-template.json"] = _json_bytes(
                 build_taxonomy_result_template(analysis.analysis["posts"])
             )
-        if classification_payload is not None:
+        if model_inputs.classification_payload is not None:
             artifacts["source/classification-results.json"] = (
-                classification_payload
+                model_inputs.classification_payload
             )
         if analysis.business_insights_prompt is not None:
             artifacts["business-insights-prompt.md"] = (
@@ -1216,7 +1238,7 @@ def run_pipeline(
                     analysis.analysis["high_performance"],
                     analysis.analysis["low_performance"],
                     reader.source_digest,
-                    classification_results_sha256,
+                    model_inputs.classification_results_sha256,
                 )
             )
             business_context = build_business_context(
@@ -1227,7 +1249,7 @@ def run_pipeline(
             business_context.update({
                 "account_name": profile.get("account_name"),
                 "collection_commit_sha256": reader.source_digest,
-                "classification_results_sha256": classification_results_sha256,
+                "classification_results_sha256": model_inputs.classification_results_sha256,
                 "performance_meta": analysis.analysis["performance_meta"],
                 "high_post_ids": [
                     item["post_id"]
@@ -1239,17 +1261,17 @@ def run_pipeline(
                 ] if isinstance(analysis.analysis["low_performance"], list) else [],
             })
             artifacts["business-context.json"] = _json_bytes(business_context)
-        if business_insight_payload is not None:
+        if model_inputs.business_insight_payload is not None:
             artifacts["source/business-insight-results.json"] = (
-                business_insight_payload
+                model_inputs.business_insight_payload
             )
         if analysis.comment_insights_prompt is not None:
             artifacts["comment-insights-prompt.md"] = (
                 analysis.comment_insights_prompt.encode("utf-8")
             )
-        if comment_insight_payload is not None:
+        if model_inputs.comment_insight_payload is not None:
             artifacts["source/comment-insight-results.json"] = (
-                comment_insight_payload
+                model_inputs.comment_insight_payload
             )
         delivery_summary = _delivery_summary(
             analysis.analysis, task_status=task_status
