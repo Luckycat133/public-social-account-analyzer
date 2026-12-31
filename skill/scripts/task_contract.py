@@ -187,12 +187,18 @@ def validate_analysis_goal(value: object) -> str | None:
     return normalized
 
 
-def new_task_id(platform: str) -> str:
-    """Create a nonempty, collision-resistant task identifier."""
+def validate_task_id_platform(platform: object) -> str:
+    """Validate the platform namespace without allocating a task identifier."""
     if not isinstance(platform, str) or re.fullmatch(
         r"[a-z][a-z0-9_-]{0,31}", platform
     ) is None:
         raise TaskContractError("platform 无法用于 task_id")
+    return platform
+
+
+def new_task_id(platform: str) -> str:
+    """Create a nonempty, collision-resistant task identifier."""
+    platform = validate_task_id_platform(platform)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     return f"{platform}-{timestamp}-{secrets.token_hex(8)}"
 

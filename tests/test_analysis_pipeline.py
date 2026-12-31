@@ -3372,3 +3372,53 @@ def test_strict_validation_only_matches_final_analysis_gate(tmp_path, missing_co
         assert strict.returncode == final.returncode == 0, (strict.stderr, final.stderr)
         assert json.loads((output / "delivery-summary.json").read_bytes())["strategy_ready"] is True
         workspace.verify_committed_workspace(str(output), allowed_artifacts=pipeline.ANALYSIS_ARTIFACTS)
+
+
+@pytest.mark.parametrize(
+    ("task_overrides", "extra_artifacts", "error"),
+    [
+        ({"task_status": "FAILED", "stop_reason": "LOGIN_REQUIRED"}, {}, "task_status=FAILED is not analyzable"),
+        ({"task_status": {"private": "secret-status"}}, {}, "task_status=INVALID is not analyzable"),
+        ({"task_id": None}, {}, "collection task_id is missing"),
+        ({"analysis_goal": " "}, {}, "collection task contract is invalid"),
+        ({}, {"source/index-evidence.json": b"[]"}, "source/index-evidence.json 必须是 JSON 对象"),
+        ({}, {"source/comments.jsonl": b"garbage"}, "source/comments.jsonl line 1 is invalid JSON"),
+        ({}, {"source/profile.json": json.dumps({
+            **_sample_profile(), "platform": "invalid platform"
+        }).encode()}, "platform 无法用于 task_id"),
+    ],
+    ids=["failed-status", "malformed-status", "missing-id", "blank-goal", "index-evidence", "comments-evidence", "platform"],
+)
+def test_model_preflight_and_final_reject_same_invalid_sealed_collection(
+    tmp_path, task_overrides, extra_artifacts, error
+):
+    """A valid seal proves identity, not semantic suitability for analysis."""
+    pipeline = _pipeline_module()
+    posts = _performance_posts()
+    source, _ = _collection(
+        tmp_path, posts=posts, task_overrides=task_overrides,
+        extra_artifacts=extra_artifacts,
+    )
+    classification = tmp_path / "classification-results.json"
+    classification.write_text(
+        json.dumps([_classification(post["post_id"]) for post in posts], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    common = [
+        sys.executable, "-E", "-S", "-B", str(Path(pipeline.__file__)),
+        "--input", str(source), "--with-llm-tax",
+        "--classification-results", str(classification),
+    ]
+    output = tmp_path / "final"
+    before = _tree_snapshot(tmp_path)
+    for args in (
+        ["--validate-only"],
+        ["--validate-only", "--require-delivery-ready"],
+        ["--output", str(output), "--require-delivery-ready"],
+    ):
+        result = subprocess.run(common + args, capture_output=True, text=True, check=False)
+        assert result.returncode == 2, (args, result.stdout, result.stderr)
+        assert error in result.stderr
+        assert "secret-status" not in result.stderr
+        assert _tree_snapshot(tmp_path) == before
+        assert not output.exists()

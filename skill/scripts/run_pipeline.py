@@ -51,6 +51,7 @@ from task_contract import (
     safe_stop_reason_label,
     safe_task_status_label,
     validate_analysis_goal,
+    validate_task_id_platform,
 )
 
 
@@ -257,6 +258,79 @@ def _collection_artifact_paths(reader: VerifiedWorkspaceReader) -> set[str]:
             "collection is missing required input: " + ", ".join(sorted(missing))
         )
     return manifested
+
+
+@dataclass(frozen=True)
+class _AnalysisCollectionInput:
+    payloads: dict[str, bytes]
+    profile: dict[str, Any]
+    task: dict[str, Any]
+    source_task_id: str
+    upstream_status: str
+    platform: str
+    analysis_goal: str | None
+
+
+def _read_analysis_collection(reader: VerifiedWorkspaceReader) -> _AnalysisCollectionInput:
+    """Read and validate one sealed analysis input for both preflight and final."""
+    manifested = _collection_artifact_paths(reader)
+    reads = {
+        relative: reader.read(relative)
+        for relative in sorted(COLLECTION_REQUIRED_ARTIFACTS)
+    }
+    for relative in COLLECTION_OPTIONAL_EVIDENCE:
+        if relative in manifested:
+            reads[relative] = reader.read(relative)
+    if any(
+        artifact.source_digest != reader.source_digest
+        or artifact.source_format != FORMAT
+        for artifact in reads.values()
+    ):
+        raise PipelineError("collection reads do not share one commit digest")
+
+    payloads = {
+        relative: artifact.payload
+        for relative, artifact in reads.items()
+        if artifact.payload is not None
+    }
+    if len(payloads) != len(reads):
+        raise PipelineError("collection artifact payload is unavailable")
+    profile = _json_object(payloads["source/profile.json"], "source/profile.json")
+    task = _json_object(payloads["task.json"], "task.json")
+    source_task_id = task.get("task_id")
+    if not isinstance(source_task_id, str) or not source_task_id:
+        raise PipelineError("collection task_id is missing")
+    upstream_status = task.get("task_status")
+    if (
+        not isinstance(upstream_status, str)
+        or upstream_status not in ANALYZABLE_TASK_STATUSES
+    ):
+        safe_status = safe_task_status_label(upstream_status)
+        safe_stop_reason = safe_stop_reason_label(task.get("stop_reason"))
+        raise PipelineError(
+            f"collection task_status={safe_status} is not analyzable; "
+            f"stop_reason={safe_stop_reason}; no analysis workspace created"
+        )
+    platform = profile.get("platform") or task.get("platform")
+    if not isinstance(platform, str) or not platform:
+        raise PipelineError("collection platform is missing")
+    try:
+        analysis_goal = validate_analysis_goal(task.get("analysis_goal"))
+        platform = validate_task_id_platform(platform)
+    except TaskContractError as exc:
+        raise PipelineError(f"collection task contract is invalid: {exc}") from exc
+
+    for relative in COLLECTION_OPTIONAL_EVIDENCE:
+        payload = payloads.get(relative)
+        if payload is None:
+            continue
+        if relative.endswith(".jsonl"):
+            _jsonl_record_count(payload, relative)
+        else:
+            _json_object(payload, relative)
+    return _AnalysisCollectionInput(
+        payloads, profile, task, source_task_id, upstream_status, platform, analysis_goal
+    )
 
 
 def run_evidence_delivery(collection_dir: str, output_dir: str) -> PipelineResult:
@@ -859,29 +933,20 @@ def validate_pipeline_inputs(
         raise PipelineError(f"collection verification failed: {exc}") from exc
 
     with reader_context as reader:
-        manifested = _collection_artifact_paths(reader)
-        profile_artifact = reader.read("source/profile.json")
-        posts_artifact = reader.read("source/posts.jsonl")
-        task_artifact = reader.read("task.json")
-        assert profile_artifact.payload is not None
-        assert posts_artifact.payload is not None
-        assert task_artifact.payload is not None
-        profile = _json_object(profile_artifact.payload, "source/profile.json")
-        task = _json_object(task_artifact.payload, "task.json")
+        collection = _read_analysis_collection(reader)
         normalization = _phase(
-            "NORMALIZE", normalize_in_memory, profile, posts_artifact.payload
+            "NORMALIZE", normalize_in_memory, collection.profile,
+            collection.payloads["source/posts.jsonl"],
         )
         if normalization.coverage.get("valid_count", 0) < 1:
             raise PipelineError("NORMALIZE failed: no analyzable rows")
-        comments_payload = None
-        if "source/comments.jsonl" in manifested:
-            comments_payload = reader.read("source/comments.jsonl").payload
+        analysis_params = dict(collection.task, analysis_goal=collection.analysis_goal)
         result = _phase(
             "VALIDATE_MODEL_RESULTS",
             analyze_in_memory,
-            profile,
+            collection.profile,
             normalization.rows,
-            task,
+            analysis_params,
             classification_results=classification_results,
             business_insight_results=business_results,
             with_business_insights=business_results is not None,
@@ -890,7 +955,7 @@ def validate_pipeline_inputs(
             comment_insight_results=comment_results,
             with_comment_insights=comment_results is not None,
             comment_insight_results_sha256=comment_digest,
-            comments_payload=comments_payload,
+            comments_payload=collection.payloads.get("source/comments.jsonl"),
         )
         if require_delivery_ready:
             _require_complete_analysis_status(_analysis_status(result))
@@ -976,62 +1041,20 @@ def run_pipeline(
             ) from exc
 
     with reader_context as reader:
-        manifested = _collection_artifact_paths(reader)
-
-        reads = {
-            relative: reader.read(relative)
-            for relative in sorted(COLLECTION_REQUIRED_ARTIFACTS)
-        }
-        for relative in COLLECTION_OPTIONAL_EVIDENCE:
-            if relative in manifested:
-                reads[relative] = reader.read(relative)
-        if any(
-            artifact.source_digest != reader.source_digest
-            or artifact.source_format != FORMAT
-            for artifact in reads.values()
-        ):
-            raise PipelineError("collection reads do not share one commit digest")
-
-        profile_payload = reads["source/profile.json"].payload
-        posts_payload = reads["source/posts.jsonl"].payload
-        task_payload = reads["task.json"].payload
-        assert profile_payload is not None
-        assert posts_payload is not None
-        assert task_payload is not None
-        profile = _json_object(profile_payload, "source/profile.json")
-        source_task = _json_object(task_payload, "task.json")
-        source_task_id = source_task.get("task_id")
-        if not isinstance(source_task_id, str) or not source_task_id:
-            raise PipelineError("collection task_id is missing")
-        upstream_status = source_task.get("task_status")
-        if upstream_status not in ANALYZABLE_TASK_STATUSES:
-            safe_status = safe_task_status_label(upstream_status)
-            safe_stop_reason = safe_stop_reason_label(
-                source_task.get("stop_reason")
-            )
-            raise PipelineError(
-                f"collection task_status={safe_status} is not analyzable; "
-                f"stop_reason={safe_stop_reason}; no analysis workspace created"
-            )
-        platform = profile.get("platform") or source_task.get("platform")
-        if not isinstance(platform, str) or not platform:
-            raise PipelineError("collection platform is missing")
+        collection = _read_analysis_collection(reader)
+        profile_payload = collection.payloads["source/profile.json"]
+        posts_payload = collection.payloads["source/posts.jsonl"]
+        task_payload = collection.payloads["task.json"]
+        profile = collection.profile
+        source_task = collection.task
+        source_task_id = collection.source_task_id
+        upstream_status = collection.upstream_status
+        platform = collection.platform
+        analysis_goal = collection.analysis_goal
         try:
-            analysis_goal = validate_analysis_goal(
-                source_task.get("analysis_goal")
-            )
             derived_task_id = new_task_id(platform)
         except TaskContractError as exc:
             raise PipelineError(f"collection task contract is invalid: {exc}") from exc
-
-        for relative in COLLECTION_OPTIONAL_EVIDENCE:
-            artifact = reads.get(relative)
-            if artifact is None or artifact.payload is None:
-                continue
-            if relative.endswith(".jsonl"):
-                _jsonl_record_count(artifact.payload, relative)
-            else:
-                _json_object(artifact.payload, relative)
 
         with execution_timer.phase("normalization"):
             normalization = _phase(
@@ -1060,11 +1083,7 @@ def run_pipeline(
                 comment_insight_results=comment_insight_results,
                 with_comment_insights=with_comment_insights,
                 comment_insight_results_sha256=comment_insight_results_sha256,
-                comments_payload=(
-                    reads["source/comments.jsonl"].payload
-                    if "source/comments.jsonl" in reads
-                    else None
-                ),
+                comments_payload=collection.payloads.get("source/comments.jsonl"),
             )
         if (analysis.analysis.get("sample_boundary") or {}).get("valid", 0) < 1:
             raise PipelineError("ANALYZE failed: no analyzable rows")
@@ -1164,9 +1183,8 @@ def run_pipeline(
             ).encode("utf-8"),
         }
         for source_relative, output_relative in COLLECTION_OPTIONAL_EVIDENCE.items():
-            artifact = reads.get(source_relative)
-            if artifact is not None and artifact.payload is not None:
-                artifacts[output_relative] = artifact.payload
+            if source_relative in collection.payloads:
+                artifacts[output_relative] = collection.payloads[source_relative]
         if analysis.taxonomy_prompt is not None:
             artifacts["taxonomy-prompt.md"] = analysis.taxonomy_prompt.encode(
                 "utf-8"
